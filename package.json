@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "learn": "tsx server/learn/train.ts",
     "service:install": "bash scripts/service.sh install",
-    "service:uninstall": "bash scripts/service.sh uninstall"
+    "service:uninstall": "bash scripts/service.sh uninstall",
+    "app:install": "bash mac/build.sh"
   },
   "dependencies": {
     "express": "^5.1.0",

@@ -51,6 +51,14 @@ npm run service:install
 
 To stop and remove it, run `npm run service:uninstall`. The server log is in `~/Library/Logs/Chartdesk.log`.
 
+### Open it like a normal Mac app
+
+```bash
+npm run app:install
+```
+
+This builds `Chartdesk.app` into `/Applications` with its own icon, so you can open it from Launchpad, Spotlight or the Dock. It shows Chartdesk in its own window and starts the server if it is not already running. It needs the Xcode command line tools (`xcode-select --install`). Chart images and exports save to your Downloads folder. Run it again after moving the Chartdesk folder.
+
 ## Using it
 
 - **Open a symbol:** just start typing, for example `BTC`, `AAPL`, `EURUSD` or `gold`.
