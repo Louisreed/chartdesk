@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chartdesk</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2314181f'/%3E%3Cpath d='M6 22l6-7 5 4 9-11' fill='none' stroke='%23f5a524' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <button id="symbol-btn" class="symbol-btn" title="Change symbol (just start typing)">
+        <span id="symbol-ticker">…</span>
+        <span id="symbol-name" class="muted"></span>
+      </button>
+      <div class="sep"></div>
+      <div id="timeframes" class="seg"></div>
+      <div class="sep"></div>
+      <div id="chart-types" class="seg"></div>
+      <div class="sep"></div>
+      <button id="indicators-btn" class="btn">Indicators</button>
+      <button id="outlook-btn" class="btn" title="Live structure read: levels, trendlines and the projected path">Outlook</button>
+      <div class="spacer"></div>
+      <button id="undo-btn" class="icon-btn" title="Undo (⌘Z)"></button>
+      <button id="redo-btn" class="icon-btn" title="Redo (⇧⌘Z)"></button>
+      <div class="sep"></div>
+      <button id="shot-btn" class="icon-btn" title="Save chart image"></button>
+      <button id="theme-btn" class="icon-btn" title="Light / dark"></button>
+      <button id="menu-btn" class="icon-btn" title="Export, import, shortcuts"></button>
+      <button id="side-btn" class="icon-btn" title="Toggle side panel"></button>
+    </header>
+
+    <nav id="tools"></nav>
+
+    <main id="stage">
+      <div id="chart"></div>
+      <div id="float-bar" hidden></div>
+      <button id="takeaway" title="Open the full outlook" hidden></button>
+      <div id="notice" hidden></div>
+    </main>
+
+    <aside id="side">
+      <div class="tabs">
+        <button data-tab="watchlist" class="tab">Watchlist</button>
+        <button data-tab="drawings" class="tab">Drawings <span id="drawings-badge" class="badge">0</span></button>
+        <button data-tab="outlook" class="tab">Outlook</button>
+      </div>
+      <div id="tab-watchlist" class="tab-body"></div>
+      <div id="tab-drawings" class="tab-body" hidden></div>
+      <div id="tab-outlook" class="tab-body" hidden></div>
+    </aside>
+
+    <footer id="status">
+      <span id="save-status" class="save-status"></span>
+      <span id="count-status"></span>
+      <span id="live-status" class="save-status"></span>
+      <div class="spacer"></div>
+      <div id="scales" class="seg small"></div>
+      <span id="clock" class="muted"></span>
+    </footer>
+  </div>
+
+  <div id="popover" class="popover" hidden></div>
+  <div id="modal" class="modal" hidden></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

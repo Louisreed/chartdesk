@@ -1,0 +1,1302 @@
+import { init } from 'klinecharts'
+import type { CandleType, Chart, DeepPartial, Styles } from 'klinecharts'
+import { api, debounce, putJson, symKey, TIMEFRAMES, type Bar, type Quote, type Sym, type Timeframe } from './api'
+import { createDataLoader, PERIODS } from './datafeed'
+import { DrawingManager, type Drawing, type IndexEntry } from './drawings'
+import { OutlookView } from './outlook'
+import {
+  DEFAULT_PROPS, DOWN, GROUPS, icon, registerCustomOverlays, TOOL_BY_ID, TOOLS, UP, withAlpha,
+  type DrawingProps, type Tool
+} from './overlays'
+
+// ================================ state ================================
+
+type Scale = 'normal' | 'logarithm' | 'percentage'
+
+interface IndicatorState {
+  name: string
+  params?: number[]
+}
+
+interface AppState {
+  symbol: Sym
+  tf: Timeframe
+  chartType: CandleType
+  theme: 'dark' | 'light'
+  scale: Scale
+  indicators: IndicatorState[]
+  watchlist: Sym[]
+  magnet: boolean
+  stay: boolean
+  toolDefaults: Record<string, Partial<DrawingProps>>
+  lastTool: Record<string, string>
+  sideOpen: boolean
+  sideTab: 'watchlist' | 'drawings' | 'outlook'
+  outlook: boolean
+}
+
+const sym = (source: Sym['source'], ticker: string, name: string, exchange: string, type: string, pricePrecision = 2): Sym =>
+  ({ source, ticker, name, exchange, type, pricePrecision, volumePrecision: source === 'binance' ? 3 : 0 })
+
+const DEFAULT_STATE: AppState = {
+  symbol: sym('binance', 'BTCUSDT', 'BTC / USDT', 'Binance', 'Crypto'),
+  tf: '1D',
+  chartType: 'candle_solid',
+  theme: 'dark',
+  scale: 'normal',
+  indicators: [{ name: 'VOL' }],
+  watchlist: [
+    sym('binance', 'BTCUSDT', 'BTC / USDT', 'Binance', 'Crypto'),
+    sym('binance', 'ETHUSDT', 'ETH / USDT', 'Binance', 'Crypto'),
+    sym('binance', 'SOLUSDT', 'SOL / USDT', 'Binance', 'Crypto'),
+    sym('yahoo', '^GSPC', 'S&P 500', 'SNP', 'Index'),
+    sym('yahoo', '^FTSE', 'FTSE 100', 'FTSE', 'Index'),
+    sym('yahoo', 'AAPL', 'Apple Inc.', 'NASDAQ', 'Stock'),
+    sym('yahoo', 'NVDA', 'NVIDIA Corporation', 'NASDAQ', 'Stock'),
+    sym('yahoo', 'GBPUSD=X', 'GBP / USD', 'FX', 'FX', 4),
+    sym('yahoo', 'GC=F', 'Gold futures', 'COMEX', 'Futures')
+  ],
+  magnet: false,
+  stay: false,
+  toolDefaults: {},
+  lastTool: {},
+  sideOpen: true,
+  sideTab: 'watchlist',
+  outlook: true
+}
+
+let state: AppState = structuredClone(DEFAULT_STATE)
+let chart: Chart
+let drawings: DrawingManager
+let outlook: OutlookView
+let needsRender = false
+let index: IndexEntry[] = []
+let lastPrice: number | null = null
+const quotes = new Map<string, Quote>()
+
+const saveState = debounce(() => {
+  putJson('/api/state', state).catch(() => { /* settings are best effort */ })
+}, 400)
+
+// ================================ helpers ================================
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T
+
+type Child = Node | string | null | undefined | false
+
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, unknown> = {},
+  ...children: Child[]
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue
+    if (k === 'class') el.className = String(v)
+    else if (k === 'html') el.innerHTML = String(v)
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v as EventListener)
+    else if (v === true) el.setAttribute(k, '')
+    else el.setAttribute(k, String(v))
+  }
+  for (const c of children) if (c) el.append(c)
+  return el
+}
+
+const ICONS = {
+  cursor: `<path d="M5 3l10 6.5-4.6 1.1L8 15.5z"/>`,
+  magnet: `<path d="M5 3v7a5 5 0 0010 0V3h-3v7a2 2 0 01-4 0V3z"/><path d="M5 6h3M12 6h3"/>`,
+  pin: `<rect x="5" y="9" width="10" height="7" rx="1.2"/><path d="M7 9V7a3 3 0 016 0v2"/>`,
+  unlock: `<rect x="5" y="9" width="10" height="7" rx="1.2"/><path d="M7 9V7a3 3 0 015.6-1.5"/>`,
+  eye: `<path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z"/><circle cx="10" cy="10" r="2.2"/>`,
+  eyeOff: `<path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z"/><path d="M4 16L16 4"/>`,
+  trash: `<path d="M4 6h12M8 6V4h4v2M6 6l.8 10h6.4L14 6"/>`,
+  undo: `<path d="M7 5L3 9l4 4M3 9h9a4 4 0 010 8h-2"/>`,
+  redo: `<path d="M13 5l4 4-4 4M17 9H8a4 4 0 000 8h2"/>`,
+  camera: `<rect x="3" y="6" width="14" height="10" rx="1.5"/><circle cx="10" cy="11" r="2.5"/><path d="M7 6l1-2h4l1 2"/>`,
+  theme: `<circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 000-13z" fill="currentColor"/>`,
+  menu: `<path d="M4 6h12M4 10h12M4 14h12"/>`,
+  panel: `<rect x="3" y="4" width="14" height="12" rx="1.5"/><path d="M12.5 4v12"/>`,
+  clone: `<rect x="7" y="7" width="9" height="9" rx="1.2"/><path d="M4 13V5a1 1 0 011-1h8"/>`,
+  close: `<path d="M5 5l10 10M15 5L5 15"/>`,
+  text: `<path d="M5 5h10M10 5v11M8 16h4"/>`
+}
+
+const PALETTE = ['#f5a524', '#e5534b', '#2fbf8f', '#3ba7c4', '#5b8def', '#a371f7', '#d264b6', '#dfe4ee', '#6b7486']
+
+function isTyping(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)
+}
+
+function formatPrice(value: number, precision: number): string {
+  return value.toLocaleString('en-GB', { minimumFractionDigits: precision, maximumFractionDigits: precision })
+}
+
+function quotePrecision(price: number): number {
+  const a = Math.abs(price)
+  return a >= 100 ? 2 : a >= 1 ? 4 : 6
+}
+
+// ------------------------------ popover ------------------------------
+
+let popoverCleanup: (() => void) | null = null
+
+function closePopover(): void {
+  $('popover').hidden = true
+  $('popover').replaceChildren()
+  popoverCleanup?.()
+  popoverCleanup = null
+}
+
+function openPopover(at: HTMLElement | { x: number; y: number }, content: Node[], place: 'below' | 'right' = 'below'): void {
+  closePopover()
+  const pop = $('popover')
+  pop.replaceChildren(...content)
+  pop.hidden = false
+  let x: number
+  let y: number
+  if (at instanceof HTMLElement) {
+    const r = at.getBoundingClientRect()
+    x = place === 'right' ? r.right + 6 : r.left
+    y = place === 'right' ? r.top : r.bottom + 6
+  } else {
+    x = at.x
+    y = at.y
+  }
+  const box = pop.getBoundingClientRect()
+  pop.style.left = `${Math.max(6, Math.min(x, window.innerWidth - box.width - 6))}px`
+  pop.style.top = `${Math.max(6, Math.min(y, window.innerHeight - box.height - 6))}px`
+  const onDown = (e: MouseEvent) => {
+    if (!pop.contains(e.target as Node)) closePopover()
+  }
+  // Defer so the click that opened it does not immediately close it.
+  setTimeout(() => document.addEventListener('mousedown', onDown, true), 0)
+  popoverCleanup = () => document.removeEventListener('mousedown', onDown, true)
+}
+
+function menuItem(label: string, onClick: () => void, opts: { iconBody?: string; key?: string; danger?: boolean; on?: boolean } = {}): HTMLElement {
+  return h('button', {
+    class: `menu-item${opts.danger ? ' danger' : ''}${opts.on ? ' on' : ''}`,
+    onclick: () => {
+      closePopover()
+      onClick()
+    }
+  },
+  opts.iconBody ? h('span', { html: icon(opts.iconBody) }).firstElementChild : null,
+  h('span', {}, label),
+  opts.key ? h('span', { class: 'key' }, opts.key) : null)
+}
+
+const menuSep = () => h('div', { class: 'menu-sep' })
+
+// ------------------------------- modal -------------------------------
+
+let modalClose: (() => void) | null = null
+
+function closeModal(): void {
+  const fn = modalClose
+  modalClose = null
+  $('modal').hidden = true
+  $('modal').replaceChildren()
+  fn?.()
+}
+
+function openModal(dialog: HTMLElement, onClose?: () => void): void {
+  closeModal()
+  closePopover()
+  modalClose = onClose ?? null
+  const modal = $('modal')
+  modal.replaceChildren(dialog)
+  modal.hidden = false
+}
+
+function askText(current: string, title: string): Promise<string | null> {
+  return new Promise(resolve => {
+    let result: string | null = null
+    const area = h('textarea', { placeholder: 'Type your note. Enter saves, Shift+Enter adds a line.' })
+    area.value = current
+    const save = () => {
+      result = area.value.trimEnd()
+      closeModal()
+    }
+    area.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault()
+        save()
+      }
+    })
+    openModal(
+      h('div', { class: 'dialog' },
+        h('h2', {}, title),
+        h('div', { class: 'body' }, area),
+        h('div', { class: 'foot' },
+          h('button', { class: 'btn outline', onclick: () => closeModal() }, 'Cancel'),
+          h('button', { class: 'btn primary', onclick: save }, 'Save'))),
+      () => resolve(result)
+    )
+    area.focus()
+    area.select()
+  })
+}
+
+function confirmDialog(title: string, message: string, action: string): Promise<boolean> {
+  return new Promise(resolve => {
+    let ok = false
+    const yes = h('button', {
+      class: 'btn primary',
+      onclick: () => {
+        ok = true
+        closeModal()
+      }
+    }, action)
+    openModal(
+      h('div', { class: 'dialog' },
+        h('h2', {}, title),
+        h('div', { class: 'body' }, message),
+        h('div', { class: 'foot' }, h('button', { class: 'btn outline', onclick: () => closeModal() }, 'Cancel'), yes)),
+      () => resolve(ok)
+    )
+    yes.focus()
+  })
+}
+
+// ============================== chart styling ==============================
+
+function chartStyles(): DeepPartial<Styles> {
+  const dark = state.theme === 'dark'
+  const grid = dark ? '#191e27' : '#eef0f4'
+  const line = dark ? '#252b36' : '#dde1e8'
+  const text = dark ? '#8891a3' : '#6b7486'
+  const accent = dark ? '#f5a524' : '#c97a00'
+  const flat = '#8891a3'
+  return {
+    grid: { horizontal: { color: grid }, vertical: { color: grid } },
+    candle: {
+      type: state.chartType,
+      bar: {
+        upColor: UP, downColor: DOWN, noChangeColor: flat,
+        upBorderColor: UP, downBorderColor: DOWN, noChangeBorderColor: flat,
+        upWickColor: UP, downWickColor: DOWN, noChangeWickColor: flat
+      },
+      area: {
+        lineColor: accent,
+        lineSize: 2,
+        backgroundColor: [{ offset: 0, color: withAlpha(accent, 0.02) }, { offset: 1, color: withAlpha(accent, 0.22) }]
+      },
+      priceMark: {
+        high: { color: text },
+        low: { color: text },
+        last: { upColor: UP, downColor: DOWN, noChangeColor: flat }
+      },
+      tooltip: { title: { color: text }, legend: { color: text } }
+    },
+    indicator: {
+      bars: [{ upColor: withAlpha(UP, 0.55), downColor: withAlpha(DOWN, 0.55), noChangeColor: withAlpha(flat, 0.55) }],
+      tooltip: { title: { color: text }, legend: { color: text } }
+    },
+    xAxis: { axisLine: { color: line }, tickLine: { color: line }, tickText: { color: text } },
+    yAxis: { axisLine: { color: line }, tickLine: { color: line }, tickText: { color: text } },
+    separator: { color: line },
+    crosshair: {
+      horizontal: { line: { color: text }, text: { backgroundColor: dark ? '#2b3240' : '#4a5263' } },
+      vertical: { line: { color: text }, text: { backgroundColor: dark ? '#2b3240' : '#4a5263' } }
+    }
+  }
+}
+
+function applyTheme(): void {
+  document.documentElement.dataset.theme = state.theme
+  chart.setStyles(state.theme)
+  chart.setStyles(chartStyles())
+}
+
+// =============================== indicators ===============================
+
+const INDICATORS: Array<{ name: string; label: string; main?: boolean }> = [
+  { name: 'MA', label: 'Moving average', main: true },
+  { name: 'EMA', label: 'Exponential moving average', main: true },
+  { name: 'SMA', label: 'Smoothed moving average', main: true },
+  { name: 'BOLL', label: 'Bollinger bands', main: true },
+  { name: 'SAR', label: 'Parabolic SAR', main: true },
+  { name: 'BBI', label: 'Bull and bear index', main: true },
+  { name: 'VOL', label: 'Volume' },
+  { name: 'MACD', label: 'MACD' },
+  { name: 'RSI', label: 'Relative strength index' },
+  { name: 'KDJ', label: 'Stochastic (KDJ)' },
+  { name: 'DMI', label: 'Directional movement (ADX)' },
+  { name: 'CCI', label: 'Commodity channel index' },
+  { name: 'WR', label: 'Williams %R' },
+  { name: 'OBV', label: 'On balance volume' },
+  { name: 'ROC', label: 'Rate of change' },
+  { name: 'MTM', label: 'Momentum' },
+  { name: 'TRIX', label: 'TRIX' },
+  { name: 'AO', label: 'Awesome oscillator' },
+  { name: 'BIAS', label: 'Bias' },
+  { name: 'PSY', label: 'Psychological line' },
+  { name: 'VR', label: 'Volume ratio' },
+  { name: 'EMV', label: 'Ease of movement' },
+  { name: 'PVT', label: 'Price volume trend' }
+]
+const INDICATOR_BY_NAME = new Map(INDICATORS.map(i => [i.name, i]))
+const MAIN_PANE = 'candle_pane'
+
+function addIndicator(ind: IndicatorState): void {
+  const def = INDICATOR_BY_NAME.get(ind.name)
+  if (!def) return
+  const create = { name: ind.name, ...(ind.params?.length ? { calcParams: ind.params } : {}) }
+  if (def.main) chart.createIndicator({ ...create, paneId: MAIN_PANE }, true)
+  else chart.createIndicator(create)
+}
+
+function toggleIndicator(name: string): void {
+  const at = state.indicators.findIndex(i => i.name === name)
+  if (at >= 0) {
+    state.indicators.splice(at, 1)
+    chart.removeIndicator({ name })
+  } else {
+    const ind = { name }
+    state.indicators.push(ind)
+    addIndicator(ind)
+  }
+  saveState()
+}
+
+function setIndicatorParams(name: string, raw: string): void {
+  const ind = state.indicators.find(i => i.name === name)
+  const params = raw.split(/[\s,]+/).map(Number).filter(n => Number.isFinite(n) && n > 0)
+  if (!ind || params.length === 0) return
+  ind.params = params
+  chart.overrideIndicator({ name, calcParams: params })
+  saveState()
+}
+
+function showIndicatorMenu(): void {
+  const build = (): Node[] => {
+    const nodes: Node[] = []
+    const section = (title: string, main: boolean) => {
+      nodes.push(h('div', { class: 'menu-head' }, title))
+      for (const def of INDICATORS.filter(i => !!i.main === main)) {
+        const active = state.indicators.find(i => i.name === def.name)
+        const row = h('div', { class: `menu-item${active ? ' on' : ''}` },
+          h('span', { class: 'check' }, active ? '✓' : ''),
+          h('span', {}, `${def.label}`),
+          h('span', { class: 'muted' }, def.name === def.label ? '' : def.name))
+        row.addEventListener('click', e => {
+          if ((e.target as HTMLElement).tagName === 'INPUT') return
+          toggleIndicator(def.name)
+          $('popover').replaceChildren(...build())
+        })
+        if (active) {
+          const current = (chart.getIndicators({ name: def.name })[0]?.calcParams ?? []) as number[]
+          if (current.length > 0) {
+            const input = h('input', { type: 'text', title: 'Lengths, comma separated. Press Enter to apply.' })
+            input.value = current.join(', ')
+            input.addEventListener('keydown', e => {
+              if (e.key === 'Enter') {
+                setIndicatorParams(def.name, input.value)
+                input.blur()
+              }
+              e.stopPropagation()
+            })
+            input.addEventListener('change', () => setIndicatorParams(def.name, input.value))
+            row.append(input)
+          }
+        }
+        nodes.push(row)
+      }
+    }
+    section('On the price chart', true)
+    section('In a panel below', false)
+    return nodes
+  }
+  openPopover($('indicators-btn'), build())
+}
+
+// ================================ top bar ================================
+
+const CHART_TYPES: Array<{ type: CandleType; label: string; body: string }> = [
+  { type: 'candle_solid', label: 'Candles', body: `<path d="M6 3v14M14 3v14"/><rect x="4" y="6" width="4" height="7" fill="currentColor"/><rect x="12" y="8" width="4" height="6" fill="currentColor"/>` },
+  { type: 'candle_stroke', label: 'Hollow candles', body: `<path d="M6 3v3M6 13v4M14 3v5M14 14v3"/><rect x="4" y="6" width="4" height="7"/><rect x="12" y="8" width="4" height="6"/>` },
+  { type: 'ohlc', label: 'Bars', body: `<path d="M6 3v14M3 7h3M6 13h3M14 4v13M11 9h3M14 12h3"/>` },
+  { type: 'area', label: 'Line', body: `<path d="M3 14l4-5 4 3 6-7"/>` }
+]
+
+function renderTopbar(): void {
+  $('symbol-ticker').textContent = state.symbol.ticker
+  $('symbol-name').textContent = [state.symbol.name, state.symbol.exchange].filter(Boolean).join(' · ')
+
+  $('timeframes').replaceChildren(...TIMEFRAMES.map(tf =>
+    h('button', { class: tf === state.tf ? 'on' : '', onclick: () => setTimeframe(tf) }, tf)))
+
+  $('chart-types').replaceChildren(...CHART_TYPES.map(t =>
+    h('button', {
+      class: t.type === state.chartType ? 'on' : '',
+      title: t.label,
+      html: icon(t.body),
+      onclick: () => {
+        state.chartType = t.type
+        chart.setStyles({ candle: { type: t.type } })
+        saveState()
+        renderTopbar()
+      }
+    })))
+
+  const scales: Array<[Scale, string, string]> = [['normal', 'Auto', 'Linear price scale'], ['logarithm', 'Log', 'Logarithmic price scale'], ['percentage', '%', 'Percent change scale']]
+  $('scales').replaceChildren(...scales.map(([value, label, title]) =>
+    h('button', {
+      class: value === state.scale ? 'on' : '',
+      title,
+      onclick: () => {
+        state.scale = value
+        chart.overrideYAxis({ paneId: MAIN_PANE, name: value })
+        saveState()
+        renderTopbar()
+      }
+    }, label)))
+
+  $<HTMLButtonElement>('undo-btn').disabled = !drawings.canUndo
+  $<HTMLButtonElement>('redo-btn').disabled = !drawings.canRedo
+}
+
+function setTimeframe(tf: Timeframe): void {
+  if (tf === state.tf) return
+  state.tf = tf
+  needsRender = true
+  saveState()
+  renderTopbar()
+  chart.setPeriod(PERIODS[tf])
+}
+
+async function openSymbol(next: Sym): Promise<void> {
+  state.symbol = next
+  lastPrice = null
+  needsRender = true
+  saveState()
+  renderTopbar()
+  renderWatchlist()
+  showNotice('Loading…', true)
+  const [meta] = await Promise.all([
+    api<Sym>(`/api/symbol?source=${next.source}&ticker=${encodeURIComponent(next.ticker)}`).catch(() => next),
+    drawings.load(next)
+  ])
+  if (state.symbol !== next) return
+  // Keep the object identity (the drawing manager compares by it) but refresh the details.
+  next.pricePrecision = meta.pricePrecision
+  next.volumePrecision = meta.volumePrecision
+  if (meta.name) next.name = meta.name
+  if (meta.exchange) next.exchange = meta.exchange
+  renderTopbar()
+  chart.setSymbol({
+    ticker: next.ticker,
+    pricePrecision: next.pricePrecision,
+    volumePrecision: next.volumePrecision,
+    source: next.source
+  })
+}
+
+// ------------------------------ notices ------------------------------
+
+function showNotice(message: string, quiet = false, retry?: () => void): void {
+  const el = $('notice')
+  el.className = quiet ? 'quiet' : ''
+  el.replaceChildren(h('div', {}, message))
+  if (retry) el.append(h('button', { class: 'btn outline', onclick: retry }, 'Try again'))
+  el.hidden = false
+}
+
+const hideNotice = () => { $('notice').hidden = true }
+
+// ============================== symbol search ==============================
+
+function openSearch(mode: 'open' | 'watch', initial = ''): void {
+  let results: Sym[] = []
+  let cursor = 0
+  let requestId = 0
+  const input = h('input', { class: 'search', placeholder: 'Search a symbol: BTC, AAPL, EURUSD, gold, FTSE…', spellcheck: 'false', autocomplete: 'off' })
+  const list = h('div', { class: 'results' })
+
+  const pick = (s: Sym) => {
+    closeModal()
+    if (mode === 'watch') {
+      if (!state.watchlist.some(w => symKey(w) === symKey(s))) {
+        state.watchlist.push(s)
+        saveState()
+        renderWatchlist()
+        void refreshQuotes()
+      }
+    } else {
+      // Reuse the watchlist entry when there is one so both stay in step.
+      void openSymbol(state.watchlist.find(w => symKey(w) === symKey(s)) ?? s)
+    }
+  }
+
+  const render = (hint?: string) => {
+    if (results.length === 0) {
+      list.replaceChildren(h('div', { class: 'empty' }, hint ?? 'Crypto pairs come from Binance; stocks, indices, FX and futures come from Yahoo Finance.'))
+      return
+    }
+    list.replaceChildren(...results.map((s, i) =>
+      h('div', { class: `row${i === cursor ? ' on' : ''}`, onclick: () => pick(s) },
+        h('div', { class: 'main' },
+          h('div', { class: 'title' }, s.ticker),
+          h('div', { class: 'sub' }, s.name)),
+        h('span', { class: 'tag' }, s.type),
+        h('span', { class: 'tag' }, s.exchange))))
+    list.querySelector('.row.on')?.scrollIntoView({ block: 'nearest' })
+  }
+
+  const search = debounce(async (q: string) => {
+    const id = ++requestId
+    if (!q.trim()) {
+      results = []
+      render()
+      return
+    }
+    try {
+      const found = await api<Sym[]>(`/api/search?q=${encodeURIComponent(q.trim())}`)
+      if (id !== requestId) return
+      results = found
+      cursor = 0
+      render(`Nothing found for "${q.trim()}".`)
+    } catch (err) {
+      if (id !== requestId) return
+      results = []
+      render(`Search failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }, 180)
+
+  input.addEventListener('input', () => search(input.value))
+  input.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      if (results.length) {
+        cursor = (cursor + (e.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length
+        render()
+      }
+    } else if (e.key === 'Enter' && results[cursor]) {
+      pick(results[cursor])
+    }
+  })
+
+  openModal(h('div', { class: 'dialog' },
+    h('h2', {}, mode === 'watch' ? 'Add to watchlist' : 'Open symbol'),
+    h('div', { class: 'body' }, input),
+    list))
+  input.value = initial
+  render()
+  input.focus()
+  if (initial) search(initial)
+}
+
+// ================================ watchlist ================================
+
+function renderWatchlist(): void {
+  const body = $('tab-watchlist')
+  const rows = state.watchlist.map(s => {
+    const key = symKey(s)
+    const q = quotes.get(key)
+    const drawn = index.find(e => e.key === key)?.count ?? 0
+    const num = h('div', { class: 'num' })
+    if (q?.price != null) {
+      num.append(h('div', {}, formatPrice(q.price, quotePrecision(q.price))))
+      if (q.changePct != null) {
+        num.append(h('div', { class: `chg ${q.changePct >= 0 ? 'up' : 'down'}` }, `${q.changePct >= 0 ? '+' : ''}${q.changePct.toFixed(2)}%`))
+      }
+    }
+    return h('div', { class: `row${key === symKey(state.symbol) ? ' on' : ''}`, onclick: () => void openSymbol(s) },
+      h('div', { class: 'main' },
+        h('div', { class: 'title' }, s.ticker),
+        h('div', { class: 'sub' }, drawn ? `${s.name} · ${drawn} drawing${drawn === 1 ? '' : 's'}` : s.name)),
+      num,
+      h('div', { class: 'actions' },
+        h('button', {
+          class: 'icon-btn',
+          title: 'Remove from watchlist',
+          html: icon(ICONS.close),
+          onclick: (e: Event) => {
+            e.stopPropagation()
+            state.watchlist = state.watchlist.filter(w => w !== s)
+            saveState()
+            renderWatchlist()
+          }
+        })))
+  })
+  body.replaceChildren(
+    h('div', { class: 'section-head' }, h('span', {}, 'Symbols'), h('button', { onclick: () => openSearch('watch') }, '+ Add')),
+    ...(rows.length ? rows : [h('div', { class: 'empty' }, 'Your watchlist is empty.')]))
+}
+
+async function refreshQuotes(): Promise<void> {
+  if (document.hidden || state.watchlist.length === 0) return
+  try {
+    const keys = state.watchlist.map(symKey).join(',')
+    const list = await api<Quote[]>(`/api/quotes?keys=${encodeURIComponent(keys)}`)
+    for (const q of list) quotes.set(q.key, q)
+    renderWatchlist()
+  } catch { /* quotes are decorative; try again next round */ }
+}
+
+// ============================== drawings panel ==============================
+
+function describe(d: Drawing): { title: string; sub: string } {
+  const tool = TOOL_BY_ID.get(d.tool)!
+  const first = d.points[0]
+  const bits: string[] = []
+  if (typeof first?.value === 'number') bits.push(formatPrice(first.value, state.symbol.pricePrecision))
+  if (typeof first?.timestamp === 'number' && d.tool !== 'hline') {
+    bits.push(new Date(first.timestamp).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }))
+  }
+  const text = d.text?.split('\n')[0]
+  return { title: text ? `${tool.label}: ${text}` : tool.label, sub: bits.join(' · ') }
+}
+
+function goToDrawing(d: Drawing): void {
+  const ts = d.points.find(p => typeof p.timestamp === 'number')?.timestamp
+  if (typeof ts === 'number' && d.tool !== 'hline') chart.scrollToTimestamp(ts + 0, 200)
+  drawings.select(d.id)
+}
+
+function renderDrawingsPanel(): void {
+  const body = $('tab-drawings')
+  const list = [...drawings.list].reverse()
+  $('drawings-badge').textContent = String(drawings.list.length)
+
+  const rows = list.map(d => {
+    const tool = TOOL_BY_ID.get(d.tool)!
+    const { title, sub } = describe(d)
+    const act = (title: string, body: string, on: boolean, fn: () => void) => h('button', {
+      class: `icon-btn${on ? ' on' : ''}`, title, html: icon(body),
+      onclick: (e: Event) => {
+        e.stopPropagation()
+        fn()
+      }
+    })
+    return h('div', { class: `row${d.id === drawings.selectedId ? ' on' : ''}${d.visible ? '' : ' dim'}`, onclick: () => goToDrawing(d) },
+      h('span', { class: 'tool-ico', style: `color:${tool.selfStyled ? 'var(--muted)' : d.props.color}`, html: icon(tool.icon) }),
+      h('div', { class: 'main' }, h('div', { class: 'title' }, title), h('div', { class: 'sub' }, sub)),
+      h('div', { class: `actions${d.lock || !d.visible ? ' pinned' : ''}` },
+        act(d.visible ? 'Hide' : 'Show', d.visible ? ICONS.eye : ICONS.eyeOff, !d.visible, () => drawings.update(d.id, { visible: !d.visible })),
+        act(d.lock ? 'Unlock' : 'Lock', d.lock ? ICONS.pin : ICONS.unlock, d.lock, () => drawings.update(d.id, { lock: !d.lock })),
+        act('Delete', ICONS.trash, false, () => drawings.remove(d.id))))
+  })
+
+  const others = index.filter(e => e.key !== symKey(state.symbol))
+  const otherRows = others.map(e => {
+    const ticker = e.symbol?.ticker ?? e.key.split(':').slice(1).join(':')
+    return h('div', {
+      class: 'row',
+      onclick: () => {
+        if (e.symbol) void openSymbol(state.watchlist.find(w => symKey(w) === e.key) ?? e.symbol)
+      }
+    },
+    h('div', { class: 'main' }, h('div', { class: 'title' }, ticker), h('div', { class: 'sub' }, e.symbol?.name ?? e.key)),
+    h('div', { class: 'num' }, String(e.count)))
+  })
+
+  body.replaceChildren(
+    h('div', { class: 'section-head' },
+      h('span', {}, `${state.symbol.ticker} · ${drawings.list.length}`),
+      drawings.list.length ? h('button', { onclick: () => void removeAllDrawings() }, 'Remove all') : null),
+    ...(rows.length ? rows : [h('div', { class: 'empty' }, drawings.loadError
+      ? `Could not load drawings: ${drawings.loadError}`
+      : 'No drawings on this symbol yet. Pick a tool on the left and click on the chart. There is no limit.')]),
+    ...(otherRows.length ? [h('div', { class: 'section-head' }, h('span', {}, 'Other symbols with drawings')), ...otherRows] : []))
+}
+
+function renderCounts(): void {
+  const here = drawings.list.length
+  const elsewhere = index.filter(e => e.key !== symKey(state.symbol)).reduce((n, e) => n + e.count, 0)
+  const symbols = new Set(index.map(e => e.key))
+  if (here > 0) symbols.add(symKey(state.symbol))
+  const total = here + elsewhere
+  $('count-status').innerHTML =
+    `<b>${here}</b> drawing${here === 1 ? '' : 's'} on ${state.symbol.ticker} · <b>${total}</b> in total across ${symbols.size} symbol${symbols.size === 1 ? '' : 's'} · no limit`
+}
+
+async function removeAllDrawings(): Promise<void> {
+  const n = drawings.list.length
+  if (n === 0) return
+  const ok = await confirmDialog('Remove all drawings?', `This removes all ${n} drawings on ${state.symbol.ticker}. You can undo it with ⌘Z while this symbol stays open.`, `Remove ${n}`)
+  if (ok) drawings.removeAll()
+}
+
+function setSideTab(tab: AppState['sideTab']): void {
+  state.sideTab = tab
+  for (const b of document.querySelectorAll<HTMLElement>('#side .tab')) b.classList.toggle('on', b.dataset.tab === tab)
+  for (const name of ['watchlist', 'drawings', 'outlook']) $(`tab-${name}`).hidden = tab !== name
+  saveState()
+}
+
+// ================================ tool rail ================================
+
+function defaultsFor(toolId: string): DrawingProps {
+  return { ...DEFAULT_PROPS, ...state.toolDefaults[toolId] }
+}
+
+function renderTools(): void {
+  const rail = $('tools')
+  const active = drawings.activeTool
+  const railBtn = (title: string, body: string, on: boolean, fn: () => void) =>
+    h('div', { class: 'tool-group' }, h('button', { class: `icon-btn${on ? ' on' : ''}`, title, html: icon(body), onclick: fn }))
+
+  const groups = GROUPS.map(g => {
+    const tools = TOOLS.filter(t => t.group === g.id)
+    const current = tools.find(t => t.id === active) ?? TOOL_BY_ID.get(state.lastTool[g.id] ?? '') ?? tools[0]
+    const title = (t: Tool) => t.hotkey ? `${t.label} (⌥${t.hotkey})` : t.label
+    const wrap = h('div', { class: 'tool-group' },
+      h('button', {
+        class: `icon-btn${current.id === active ? ' on' : ''}`,
+        title: title(current),
+        html: icon(current.icon),
+        onclick: () => pickTool(current.id)
+      }))
+    if (tools.length > 1) {
+      const openMenu = (e: Event) => {
+        e.preventDefault()
+        e.stopPropagation()
+        openPopover(wrap, [
+          h('div', { class: 'menu-head' }, g.label),
+          ...tools.map(t => menuItem(t.label, () => pickTool(t.id), { iconBody: t.icon, key: t.hotkey ? `⌥${t.hotkey}` : undefined, on: t.id === current.id }))
+        ], 'right')
+      }
+      wrap.append(h('button', { class: 'caret', title: `More ${g.label.toLowerCase()}`, onclick: openMenu }, '▸'))
+      wrap.addEventListener('contextmenu', openMenu)
+    }
+    return wrap
+  })
+
+  rail.replaceChildren(
+    railBtn('Pointer (Esc)', ICONS.cursor, !active, () => drawings.cancelTool()),
+    h('div', { class: 'rail-sep' }),
+    ...groups,
+    h('div', { class: 'rail-sep' }),
+    railBtn('Magnet: snap to candle prices', ICONS.magnet, state.magnet, () => {
+      state.magnet = !state.magnet
+      drawings.setMagnet(state.magnet)
+      saveState()
+      renderTools()
+    }),
+    railBtn('Keep the tool active after each drawing', ICONS.pin, state.stay, () => {
+      state.stay = !state.stay
+      drawings.stayInTool = state.stay
+      saveState()
+      renderTools()
+    }),
+    railBtn(drawings.hiddenAll ? 'Show all drawings' : 'Hide all drawings', drawings.hiddenAll ? ICONS.eyeOff : ICONS.eye, drawings.hiddenAll, () => {
+      drawings.setHiddenAll(!drawings.hiddenAll)
+      renderTools()
+    }),
+    railBtn('Remove all drawings on this symbol', ICONS.trash, false, () => void removeAllDrawings()))
+  $('stage').classList.toggle('drawing', !!active)
+}
+
+function pickTool(toolId: string): void {
+  const tool = TOOL_BY_ID.get(toolId)
+  if (!tool) return
+  state.lastTool[tool.group] = toolId
+  saveState()
+  if (drawings.hiddenAll) drawings.setHiddenAll(false)
+  drawings.startTool(toolId)
+  renderTools()
+}
+
+// ============================ floating style bar ============================
+
+function renderFloatBar(d: Drawing | null): void {
+  const bar = $('float-bar')
+  if (!d) {
+    bar.hidden = true
+    bar.replaceChildren()
+    return
+  }
+  const tool = TOOL_BY_ID.get(d.tool)!
+  const setProps = (props: Partial<DrawingProps>) => {
+    state.toolDefaults[d.tool] = { ...state.toolDefaults[d.tool], ...props }
+    saveState()
+    drawings.update(d.id, { props })
+  }
+  const select = (title: string, options: Array<[string, string]>, value: string, fn: (v: string) => void) => {
+    const el = h('select', { title, onchange: () => fn(el.value) }, ...options.map(([v, label]) => h('option', { value: v }, label)))
+    el.value = value
+    return el
+  }
+  const btn = (title: string, body: string, on: boolean, fn: () => void) =>
+    h('button', { class: `icon-btn${on ? ' on' : ''}`, title, html: icon(body), onclick: fn })
+
+  const parts: Child[] = [h('span', { class: 'name' }, tool.label)]
+  if (!tool.selfStyled) {
+    const custom = h('input', { type: 'color', class: 'swatch-custom', title: 'Custom colour' })
+    custom.value = d.props.color
+    custom.addEventListener('change', () => setProps({ color: custom.value }))
+    parts.push(h('div', { class: 'swatches' },
+      ...PALETTE.map(c => h('button', {
+        class: `swatch${c === d.props.color ? ' on' : ''}`, style: `background:${c}`, title: c,
+        onclick: () => setProps({ color: c })
+      })),
+      custom))
+    if (d.tool === 'text') {
+      parts.push(select('Text size', [['12', 'Small'], ['14', 'Medium'], ['18', 'Large'], ['24', 'Huge']], String(d.props.textSize), v => setProps({ textSize: Number(v) })))
+    } else {
+      parts.push(select('Thickness', [['1', '1 px'], ['2', '2 px'], ['3', '3 px'], ['4', '4 px']], String(d.props.size), v => setProps({ size: Number(v) })))
+      parts.push(select('Line style', [['solid', 'Solid'], ['dashed', 'Dashed'], ['dotted', 'Dotted']], d.props.dash, v => setProps({ dash: v as DrawingProps['dash'] })))
+    }
+    if (tool.fillable) {
+      parts.push(select('Fill', [['0', 'No fill'], ['0.08', 'Light fill'], ['0.14', 'Medium fill'], ['0.28', 'Strong fill']], String(d.props.fill), v => setProps({ fill: Number(v) })))
+    }
+  }
+  if (tool.textual) parts.push(btn(d.tool === 'text' ? 'Edit text' : 'Add a label', ICONS.text, false, () => void drawings.editText(d.id)))
+  parts.push(
+    h('div', { class: 'sep' }),
+    btn('Duplicate', ICONS.clone, false, () => drawings.clone(d.id)),
+    btn(d.lock ? 'Unlock' : 'Lock in place', d.lock ? ICONS.pin : ICONS.unlock, d.lock, () => drawings.update(d.id, { lock: !d.lock })),
+    btn('Hide', ICONS.eye, false, () => {
+      drawings.update(d.id, { visible: false })
+      drawings.select(null)
+    }),
+    btn('Delete (⌫)', ICONS.trash, false, () => drawings.remove(d.id)))
+  bar.replaceChildren(...(parts.filter(Boolean) as Node[]))
+  bar.hidden = false
+}
+
+// ============================== context menus ==============================
+
+let overlayMenuAt = 0
+
+function showDrawingMenu(d: Drawing, x: number, y: number): void {
+  overlayMenuAt = performance.now()
+  const tool = TOOL_BY_ID.get(d.tool)!
+  openPopover({ x, y }, [
+    h('div', { class: 'menu-head' }, tool.label),
+    tool.textual ? menuItem(d.tool === 'text' ? 'Edit text' : 'Edit label', () => void drawings.editText(d.id), { iconBody: ICONS.text }) : null as never,
+    menuItem('Duplicate', () => drawings.clone(d.id), { iconBody: ICONS.clone }),
+    menuItem(d.lock ? 'Unlock' : 'Lock in place', () => drawings.update(d.id, { lock: !d.lock }), { iconBody: ICONS.pin }),
+    menuItem('Hide', () => drawings.update(d.id, { visible: false }), { iconBody: ICONS.eyeOff }),
+    menuSep(),
+    menuItem('Delete', () => drawings.remove(d.id), { iconBody: ICONS.trash, key: '⌫', danger: true })
+  ].filter(Boolean))
+}
+
+function showChartMenu(e: MouseEvent): void {
+  const stage = $('chart').getBoundingClientRect()
+  const x = e.clientX - stage.left
+  const y = e.clientY - stage.top
+  const pane = chart.getSize(MAIN_PANE, 'main')
+  const items: Node[] = []
+  if (pane && y >= pane.top && y <= pane.top + pane.height && x <= pane.left + pane.width) {
+    const point = chart.convertFromPixel([{ x, y: y - pane.top }], { paneId: MAIN_PANE })
+    const value = (Array.isArray(point) ? point[0] : point)?.value
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      const price = Number(value.toFixed(state.symbol.pricePrecision))
+      items.push(menuItem(`Horizontal line at ${formatPrice(price, state.symbol.pricePrecision)}`, () => {
+        drawings.add('hline', [{ timestamp: Date.now(), value: price }])
+      }, { iconBody: TOOL_BY_ID.get('hline')!.icon }))
+      items.push(menuSep())
+    }
+  }
+  items.push(
+    menuItem('Jump to latest bar', () => chart.scrollToRealTime(200)),
+    menuItem(drawings.hiddenAll ? 'Show all drawings' : 'Hide all drawings', () => {
+      drawings.setHiddenAll(!drawings.hiddenAll)
+      renderTools()
+    }, { iconBody: ICONS.eye }),
+    menuItem('Save chart image', saveImage, { iconBody: ICONS.camera }))
+  if (drawings.list.length > 0) {
+    items.push(menuSep(), menuItem(`Remove all ${drawings.list.length} drawings…`, () => void removeAllDrawings(), { iconBody: ICONS.trash, danger: true }))
+  }
+  openPopover({ x: e.clientX, y: e.clientY }, items)
+}
+
+// ============================ export / import / misc ============================
+
+function download(name: string, href: string): void {
+  const a = h('a', { href, download: name })
+  document.body.append(a)
+  a.click()
+  a.remove()
+}
+
+function saveImage(): void {
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#0d1016'
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')
+  download(`${state.symbol.ticker}-${state.tf}-${stamp}.png`, chart.getConvertPictureUrl(true, 'png', bg))
+}
+
+async function exportAll(): Promise<void> {
+  await drawings.flush()
+  const data = await api<unknown>('/api/export')
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' }))
+  download(`chartdesk-export-${new Date().toISOString().slice(0, 10)}.json`, url)
+  setTimeout(() => URL.revokeObjectURL(url), 5000)
+}
+
+function importFile(): void {
+  const input = h('input', { type: 'file', accept: 'application/json,.json' })
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0]
+    if (!file) return
+    try {
+      await drawings.flush()
+      const result = await api<{ added: number }>('/api/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: await file.text()
+      })
+      await drawings.load(state.symbol)
+      drawings.render()
+      setSaveStatus('saved', `Imported ${result.added} drawing${result.added === 1 ? '' : 's'}`)
+    } catch (err) {
+      setSaveStatus('error', `Import failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  })
+  input.click()
+}
+
+function showShortcuts(): void {
+  const rows: Array<[string, string]> = [
+    ['Open a symbol', 'just start typing'],
+    ['Cancel tool / deselect', 'Esc'],
+    ['Delete selected drawing', '⌫'],
+    ['Undo / redo', '⌘Z / ⇧⌘Z'],
+    ...TOOLS.filter(t => t.hotkey).map(t => [t.label, `⌥${t.hotkey}`] as [string, string]),
+    ['Drawing menu', 'right-click a drawing'],
+    ['Edit a note or line label', 'double-click it'],
+    ['Zoom', 'scroll or pinch'],
+    ['Pan', 'drag']
+  ]
+  openModal(h('div', { class: 'dialog' },
+    h('h2', {}, 'Shortcuts'),
+    h('div', { class: 'body' },
+      h('table', { class: 'keys' }, ...rows.map(([a, b]) => h('tr', {}, h('td', {}, a), h('td', {}, h('kbd', {}, b)))))),
+    h('div', { class: 'foot' }, h('button', { class: 'btn primary', onclick: () => closeModal() }, 'Close'))))
+}
+
+function setSaveStatus(status: 'idle' | 'saving' | 'saved' | 'error', detail?: string): void {
+  const el = $('save-status')
+  el.className = `save-status ${status}`
+  el.textContent = detail ?? (status === 'saving' ? 'Saving…' : status === 'saved' ? 'All drawings saved to disk' : status === 'error' ? 'Save problem' : 'Ready')
+  el.title = detail ?? ''
+}
+
+function updateTitle(): void {
+  document.title = lastPrice === null
+    ? `${state.symbol.ticker} · Chartdesk`
+    : `${state.symbol.ticker} ${formatPrice(lastPrice, state.symbol.pricePrecision)} · Chartdesk`
+}
+
+// The outlook follows the market: edits redraw it straight away, ticks at most every 1.5s.
+const scheduleOutlook = debounce(() => outlook?.refresh(true), 120)
+let outlookTickAt = 0
+function tickOutlook(): void {
+  const now = performance.now()
+  if (now - outlookTickAt < 1500) return
+  outlookTickAt = now
+  outlook.refresh()
+}
+
+// ------------------------------ staying live ------------------------------
+// Three safety nets so the chart and outlook are never quietly out of date:
+// a heartbeat that recalculates even without ticks, a watchdog that reloads when the
+// feed goes silent (sleep, dropped wifi), and a catch-up whenever the tab is shown again.
+
+let lastDataAt = 0
+let lastReloadAt = 0
+const STALE_MS = 45_000
+
+function reloadIfStale(limit = STALE_MS): boolean {
+  const now = Date.now()
+  if (lastDataAt === 0 || now - lastDataAt < limit || now - lastReloadAt < 20_000) return false
+  lastReloadAt = now
+  chart.resetData() // refetches bars and reopens the live feed; drawings stay put
+  return true
+}
+
+function renderLiveStatus(): void {
+  const el = $('live-status')
+  const age = lastDataAt ? Math.round((Date.now() - lastDataAt) / 1000) : null
+  const ago = (s: number) => s < 2 ? 'just now' : s < 90 ? `${s}s ago` : `${Math.round(s / 60)}m ago`
+  if (age === null) {
+    el.className = 'save-status'
+    el.textContent = 'Waiting for data'
+  } else if (age * 1000 >= STALE_MS) {
+    el.className = 'save-status saving'
+    el.textContent = `Reconnecting, last price ${ago(age)}`
+  } else {
+    el.className = 'save-status saved'
+    const outlookAge = state.outlook && outlook.updatedAt ? ` · outlook ${ago(Math.round((Date.now() - outlook.updatedAt) / 1000))}` : ''
+    el.textContent = `Live · price ${ago(age)}${outlookAge}`
+  }
+}
+
+function heartbeat(): void {
+  if (!document.hidden) {
+    if (!reloadIfStale()) outlook.refresh()
+  }
+  renderLiveStatus()
+}
+
+// ================================ keyboard ================================
+
+function onKeyDown(e: KeyboardEvent): void {
+  if (e.key === 'Escape') {
+    if (!$('modal').hidden) closeModal()
+    else if (!$('popover').hidden) closePopover()
+    else if (drawings.activeTool) {
+      drawings.cancelTool()
+      renderTools()
+    } else drawings.select(null)
+    return
+  }
+  if (!$('modal').hidden || isTyping(e.target)) return
+
+  const mod = e.metaKey || e.ctrlKey
+  if (mod && e.key.toLowerCase() === 'z') {
+    e.preventDefault()
+    if (e.shiftKey) drawings.redo()
+    else drawings.undo()
+    return
+  }
+  if (mod && e.key.toLowerCase() === 'y') {
+    e.preventDefault()
+    drawings.redo()
+    return
+  }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && drawings.selectedId) {
+    e.preventDefault()
+    drawings.remove(drawings.selectedId)
+    return
+  }
+  if (e.altKey && !mod && e.code.startsWith('Key')) {
+    const tool = TOOLS.find(t => t.hotkey === e.code.slice(3))
+    if (tool) {
+      e.preventDefault()
+      pickTool(tool.id)
+    }
+    return
+  }
+  if (!mod && !e.altKey && /^[a-zA-Z^]$/.test(e.key)) {
+    e.preventDefault()
+    openSearch('open', e.key.toUpperCase())
+  }
+}
+
+// ================================= boot =================================
+
+async function boot(): Promise<void> {
+  try {
+    const saved = await api<Partial<AppState>>('/api/state')
+    state = { ...structuredClone(DEFAULT_STATE), ...saved }
+    if (!TIMEFRAMES.includes(state.tf)) state.tf = '1D'
+    if (!Array.isArray(state.watchlist)) state.watchlist = structuredClone(DEFAULT_STATE.watchlist)
+    if (!Array.isArray(state.indicators)) state.indicators = []
+    // Point the active symbol at its watchlist entry so the two stay in step.
+    state.symbol = state.watchlist.find(w => symKey(w) === symKey(state.symbol)) ?? state.symbol
+  } catch { /* first run, or the server has no state yet */ }
+
+  document.documentElement.dataset.theme = state.theme
+  registerCustomOverlays()
+
+  const created = init($('chart'), { styles: state.theme })
+  if (!created) throw new Error('Chart failed to initialise')
+  chart = created
+  chart.setStyles(chartStyles())
+
+  drawings = new DrawingManager(chart, {
+    onChange: () => {
+      renderDrawingsPanel()
+      renderCounts()
+      renderTopbar()
+      scheduleOutlook()
+    },
+    onSelect: d => {
+      renderFloatBar(d)
+      renderDrawingsPanel()
+    },
+    onToolChange: () => renderTools(),
+    onContextMenu: showDrawingMenu,
+    onSaveStatus: setSaveStatus,
+    onIndex: entries => {
+      index = entries
+      renderDrawingsPanel()
+      renderCounts()
+      renderWatchlist()
+    },
+    askText,
+    defaultsFor,
+    currentTimeframe: () => state.tf
+  })
+  drawings.magnet = state.magnet
+  outlook = new OutlookView(chart, {
+    panel: $('tab-outlook'),
+    banner: $('takeaway'),
+    drawings: () => drawings.list,
+    timeframe: () => state.tf,
+    ticker: () => state.symbol.ticker,
+    format: price => formatPrice(price, state.symbol.pricePrecision),
+    onPickDrawing: id => {
+      const d = drawings.get(id)
+      if (d) goToDrawing(d)
+    }
+  })
+  outlook.enabled = state.outlook
+  drawings.stayInTool = state.stay
+
+  let loadingTimer: ReturnType<typeof setTimeout> | undefined
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let autoRetries = 0
+  chart.setDataLoader(createDataLoader({
+    earliestNeeded: () => drawings.earliestTimestamp(),
+    onLoading: () => {
+      clearTimeout(loadingTimer)
+      loadingTimer = setTimeout(() => showNotice('Loading…', true), 250)
+    },
+    onLoaded: () => {
+      clearTimeout(loadingTimer)
+      clearTimeout(retryTimer)
+      autoRetries = 0
+      lastDataAt = Date.now()
+      hideNotice()
+      if (needsRender) {
+        needsRender = false
+        drawings.render()
+      }
+      // Rendering drawings clears the chart's overlays, so always redraw the outlook after it.
+      outlook.refresh(true)
+      const bars = chart.getDataList()
+      lastPrice = bars[bars.length - 1]?.close ?? null
+      updateTitle()
+    },
+    onError: message => {
+      clearTimeout(loadingTimer)
+      clearTimeout(retryTimer)
+      const retry = () => {
+        clearTimeout(retryTimer)
+        chart.resetData()
+      }
+      // Blips usually clear on their own, so quietly retry a few times before giving up.
+      if (autoRetries < 4) {
+        autoRetries++
+        showNotice(`Could not load ${state.symbol.ticker} ${state.tf}: ${message} Retrying…`, false, retry)
+        retryTimer = setTimeout(retry, 2500 * autoRetries)
+      } else {
+        showNotice(`Could not load ${state.symbol.ticker} ${state.tf}: ${message}`, false, () => {
+          autoRetries = 0
+          retry()
+        })
+      }
+    },
+    onTick: (bar: Bar) => {
+      lastPrice = bar.close
+      lastDataAt = Date.now()
+      updateTitle()
+      tickOutlook()
+    },
+    onGap: () => chart.resetData()
+  }))
+
+  for (const ind of state.indicators) addIndicator(ind)
+  if (state.scale !== 'normal') chart.overrideYAxis({ paneId: MAIN_PANE, name: state.scale })
+  chart.setPeriod(PERIODS[state.tf])
+
+  // Static chrome
+  $('undo-btn').innerHTML = icon(ICONS.undo)
+  $('redo-btn').innerHTML = icon(ICONS.redo)
+  $('shot-btn').innerHTML = icon(ICONS.camera)
+  $('theme-btn').innerHTML = icon(ICONS.theme)
+  $('menu-btn').innerHTML = icon(ICONS.menu)
+  $('side-btn').innerHTML = icon(ICONS.panel)
+  $('undo-btn').onclick = () => drawings.undo()
+  $('redo-btn').onclick = () => drawings.redo()
+  $('shot-btn').onclick = saveImage
+  $('symbol-btn').onclick = () => openSearch('open')
+  $('indicators-btn').onclick = showIndicatorMenu
+  const applyOutlook = () => $('outlook-btn').classList.toggle('on', state.outlook)
+  $('outlook-btn').onclick = () => {
+    state.outlook = !state.outlook
+    outlook.setEnabled(state.outlook)
+    if (state.outlook) {
+      state.sideOpen = true
+      $('app').classList.remove('side-closed')
+      $('side-btn').classList.add('on')
+      setSideTab('outlook')
+    }
+    applyOutlook()
+  $('takeaway').onclick = () => {
+    state.sideOpen = true
+    $('app').classList.remove('side-closed')
+    $('side-btn').classList.add('on')
+    setSideTab('outlook')
+  }
+    saveState()
+  }
+  applyOutlook()
+  $('theme-btn').onclick = () => {
+    state.theme = state.theme === 'dark' ? 'light' : 'dark'
+    applyTheme()
+    saveState()
+  }
+  $('menu-btn').onclick = () => openPopover($('menu-btn'), [
+    menuItem('Export all drawings…', () => void exportAll()),
+    menuItem('Import drawings…', importFile),
+    menuSep(),
+    menuItem('Keyboard shortcuts', showShortcuts)
+  ])
+  const applySide = () => {
+    $('app').classList.toggle('side-closed', !state.sideOpen)
+    $('side-btn').classList.toggle('on', state.sideOpen)
+  }
+  $('side-btn').onclick = () => {
+    state.sideOpen = !state.sideOpen
+    applySide()
+    saveState()
+  }
+  applySide()
+  for (const b of document.querySelectorAll<HTMLElement>('#side .tab')) {
+    b.onclick = () => setSideTab(b.dataset.tab as AppState['sideTab'])
+  }
+  setSideTab(state.sideTab)
+  $('modal').addEventListener('mousedown', e => {
+    if (e.target === $('modal')) closeModal()
+  })
+
+  $('chart').addEventListener('contextmenu', e => {
+    e.preventDefault()
+    // The chart reports a right-click on a drawing first; only show the chart menu otherwise.
+    setTimeout(() => {
+      if (performance.now() - overlayMenuAt > 80) showChartMenu(e)
+    }, 0)
+  })
+  new ResizeObserver(() => chart.resize()).observe($('stage'))
+  document.addEventListener('keydown', onKeyDown)
+  window.addEventListener('beforeunload', () => {
+    if (drawings.hasUnsaved) void drawings.flush(true)
+  })
+
+  setInterval(() => {
+    $('clock').textContent = new Date().toLocaleTimeString('en-GB')
+  }, 1000)
+  setInterval(() => void refreshQuotes(), 15_000)
+  setInterval(heartbeat, 5_000)
+  setInterval(renderLiveStatus, 1_000)
+  const catchUp = () => {
+    if (document.hidden) return
+    void refreshQuotes()
+    // Coming back to the tab: anything older than 15s gets a full refresh straight away.
+    if (!reloadIfStale(15_000)) outlook.refresh(true)
+  }
+  document.addEventListener('visibilitychange', catchUp)
+  window.addEventListener('focus', catchUp)
+  window.addEventListener('online', () => reloadIfStale(0))
+
+  setSaveStatus('idle')
+  renderTopbar()
+  renderTools()
+  renderWatchlist()
+  renderDrawingsPanel()
+  renderCounts()
+  void refreshQuotes()
+  await openSymbol(state.symbol)
+}
+
+boot().catch(err => {
+  document.body.innerHTML = `<pre style="padding:24px;color:#e5534b;white-space:pre-wrap">Chartdesk failed to start:\n${String(err?.stack ?? err)}</pre>`
+})
