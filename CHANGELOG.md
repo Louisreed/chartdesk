@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0 - 7 December 2026
+
+The outlook now learns from its own calls, and only claims an edge it has proved.
+
+### Added
+
+- Learning loop: the server logs calls on every watched chart (1h, 4h, 1D) with what the chart looked like, scores them against what price did, and retrains daily on replayed history plus live calls.
+- New models are adopted only if they beat chance and the current model on recent unseen data.
+- With an adopted model, the outlook picks the direction with the clearest edge and shows its odds against chance, or says "No clear read" when neither direction has one.
+- Chance odds shown on every call.
+- Learning scoreboard (top-right menu): live record by chart, weekly hit rate against chance, every training run, and which kinds of target work, including your own lines.
+- `npm run service:install` starts Chartdesk at login on macOS and keeps it running; `npm run learn` trains by hand.
+
+### Changed
+
+- Live calls are logged by the server instead of the browser, in `data/learn/`. The old `data/calls.json` is no longer used.
+
 ## 0.2.0 - 7 December 2026
 
 The looking-glass release: Chartdesk now shows what is moving price, not just price itself.

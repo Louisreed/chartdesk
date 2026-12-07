@@ -6,9 +6,10 @@ import { DrawingManager, type Drawing, type IndexEntry } from './drawings'
 import { OutlookView } from './outlook'
 import { isCrypto, MarketContext } from './context'
 import { bindContext, CONTEXT_INDICATORS, refreshContextIndicators, registerContextIndicators } from './indicators'
-import { backtest, liveRecord, logCall, readFrames, TF_MS, type FrameRead, type TrackRecord } from './forecast'
+import { backtest, readFrames, TF_MS, type FrameRead, type LiveTally, type TrackRecord } from './forecast'
+import type { Model } from './learn/model'
 import { Alerts, type AlertSettings } from './alerts'
-import { crowdSection, eventsSection, framesBanner, framesSection, recordSection, renderMarkets, upcoming, wallsFrom } from './insights'
+import { crowdSection, eventsSection, framesBanner, framesSection, recordSection, renderMarkets, upcoming, wallsFrom, type LearningInfo } from './insights'
 import {
   DEFAULT_PROPS, DOWN, GROUPS, icon, registerCustomOverlays, TOOL_BY_ID, TOOLS, UP, withAlpha,
   type DrawingProps, type Tool
@@ -80,7 +81,8 @@ const market = new MarketContext()
 let alerts: Alerts
 let frames: FrameRead[] | null = null
 let testRecord: TrackRecord | null = null
-let liveRec: TrackRecord | null = null
+let liveRec: LiveTally | null = null
+let learning: LearningInfo | null = null
 let cancelBacktest: (() => void) | null = null
 let needsRender = false
 let index: IndexEntry[] = []
@@ -1099,7 +1101,7 @@ function checkRecord(): void {
     testRecord = r
     outlook.repaint()
   })
-  liveRecord(sym, tf, bars).then(r => {
+  api<LiveTally>(`/api/learn/series?key=${encodeURIComponent(symKey(sym))}&tf=${tf}`).then(r => {
     if (sym !== state.symbol || tf !== state.tf) return
     liveRec = r
     outlook.repaint()
@@ -1135,18 +1137,151 @@ function toast(title: string, body: string): void {
   node.addEventListener('click', () => node.remove())
 }
 
-const lastLogAt = new Map<string, number>()
 /** False between asking for a new symbol or timeframe and its bars arriving, so stale bars never trigger alerts. */
 let dataReady = false
-function onOutlookUpdate(o: Parameters<NonNullable<ConstructorParameters<typeof OutlookView>[1]['onUpdate']>>[0], bars: Bar[]): void {
+function onOutlookUpdate(o: Parameters<NonNullable<ConstructorParameters<typeof OutlookView>[1]['onUpdate']>>[0]): void {
   if (!dataReady) return
   alerts.check(state.symbol.ticker, o, price => formatPrice(price, state.symbol.pricePrecision))
-  const now = Date.now()
-  const key = `${symKey(state.symbol)}|${state.tf}`
-  if (now - (lastLogAt.get(key) ?? 0) > 30_000) {
-    lastLogAt.set(key, now)
-    void logCall(state.symbol, state.tf, o, bars)
+}
+
+// ------------------------------ learning loop ------------------------------
+
+interface LearnSummary {
+  current: number | null
+  status: { running: boolean; finishedAt: number | null; error: string | null; progress: string }
+  models: Array<Omit<Model, 'mean' | 'std' | 'weights'>>
+  live: {
+    all: LiveTally
+    yours: LiveTally
+    total: number
+    firstAt: number | null
+    series: Array<LiveTally & { key: string; tf: string }>
+    weekly: Array<LiveTally & { week: number }>
   }
+}
+
+let summary: LearnSummary | null = null
+
+/** Pick up a newly adopted model and the latest training verdict. */
+async function loadLearning(): Promise<void> {
+  try {
+    const [model, sum] = await Promise.all([api<Model | null>('/api/learn/model'), api<LearnSummary>('/api/learn/summary')])
+    summary = sum
+    const latest = sum.models[0]
+    learning = { version: sum.current, latest: latest ? { version: latest.version, createdAt: latest.createdAt, verdict: latest.verdict } : null }
+    outlook.setModel(model)
+    outlook.repaint()
+  } catch { /* server without the learning loop */ }
+}
+
+const dayLabel = (t: number) => new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+const pctOf = (hits: number, n: number) => (n ? `${Math.round((hits / n) * 100)}%` : 'n/a')
+
+function tallyCells(t: LiveTally): HTMLElement[] {
+  const decided = t.hits + t.misses
+  const rate = decided ? t.hits / decided : null
+  const tone = rate === null || decided < 20 ? '' : rate >= t.chance + 0.1 ? 'up' : rate <= t.chance - 0.1 ? 'down' : ''
+  return [
+    h('td', {}, `${t.hits} / ${decided}`),
+    h('td', { class: tone }, rate === null ? 'n/a' : `${Math.round(rate * 100)}%`),
+    h('td', { class: 'muted' }, decided ? `${Math.round(t.chance * 100)}%` : 'n/a'),
+    h('td', { class: 'muted' }, String(t.open))
+  ]
+}
+
+/** A small line chart of weekly live hit rate against chance. */
+function weeklyChart(weeks: LearnSummary['live']['weekly']): HTMLElement {
+  const W = 520
+  const H = 120
+  const pad = 24
+  const pts = weeks.filter(w => w.hits + w.misses > 0)
+  if (pts.length < 2) return h('p', { class: 'muted' }, 'The weekly chart appears once there are two weeks of settled live calls.')
+  const x = (i: number) => pad + (i / (pts.length - 1)) * (W - pad * 2)
+  const y = (v: number) => H - pad - v * (H - pad * 2)
+  const path = (f: (w: (typeof pts)[number]) => number) => pts.map((w, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(f(w)).toFixed(1)}`).join(' ')
+  const svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Weekly live hit rate against chance">
+    <line x1="${pad}" x2="${W - pad}" y1="${y(0.5)}" y2="${y(0.5)}" stroke="currentColor" stroke-opacity="0.15"/>
+    <text x="2" y="${y(0.5) + 4}" font-size="10" fill="currentColor" opacity="0.5">50%</text>
+    <path d="${path(w => w.chance)}" fill="none" stroke="#8891a3" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <path d="${path(w => w.hits / (w.hits + w.misses))}" fill="none" stroke="#2fbf8f" stroke-width="2"/>
+  </svg>`
+  return h('div', { class: 'weekly', html: svg })
+}
+
+async function showScoreboard(): Promise<void> {
+  await loadLearning()
+  const s = summary
+  const body = h('div', { class: 'body scoreboard' })
+  const foot = h('div', { class: 'foot' })
+  const render = () => {
+    if (!s) {
+      body.replaceChildren(h('p', {}, 'The learning loop is not available. Restart the server to turn it on.'))
+      return
+    }
+    const latest = s.models[0]
+    const parts: Node[] = [
+      h('p', {}, 'Every few hours the server makes a call on each chart in your watchlist (1h, 4h and 1D), logs what the chart looked like, and later checks whether price reached the target before the "wrong if" level. Once a day it retrains on years of replayed history plus these live calls. A new model is only used if it beats both chance and the current model on recent data it was not trained on.'),
+      h('h3', {}, 'Right now'),
+      h('p', { class: s.current ? 'up' : '' }, s.current
+        ? `Using model v${s.current}.`
+        : 'No model has beaten chance yet, so the outlook shows plain chance odds and says "no clear read" rather than guess.'),
+      h('p', { class: 'muted' }, s.status.running ? `Training now: ${s.status.progress}` : s.status.error ? 'The last training run failed. It will try again tomorrow.' : latest ? `Last trained ${dayLabel(latest.createdAt)}. Next run about 24 hours after that, while the server is on.` : 'Not trained yet.')
+    ]
+    parts.push(h('h3', {}, 'Live calls'))
+    if (s.live.total === 0) parts.push(h('p', { class: 'muted' }, 'None logged yet. The first ones appear within an hour of the server starting.'))
+    else {
+      parts.push(h('p', { class: 'muted' }, `${s.live.total} calls logged since ${dayLabel(s.live.firstAt ?? Date.now())}. Shown below are the calls the app actually displayed.`))
+      parts.push(weeklyChart(s.live.weekly))
+      const head = h('tr', {}, h('th', {}, 'Chart'), h('th', {}, 'Right'), h('th', {}, 'Hit rate'), h('th', {}, 'Chance'), h('th', {}, 'Open'))
+      const rows = [
+        h('tr', { class: 'total' }, h('td', {}, 'All charts'), ...tallyCells(s.live.all)),
+        h('tr', {}, h('td', {}, 'Targets on your own lines'), ...tallyCells(s.live.yours)),
+        ...s.live.series.map(r => h('tr', {}, h('td', {}, `${r.key.split(':')[1]} ${r.tf}`), ...tallyCells(r)))
+      ]
+      parts.push(h('table', { class: 'grid' }, h('thead', {}, head), h('tbody', {}, ...rows)))
+    }
+    parts.push(h('h3', {}, 'Training runs'))
+    if (s.models.length === 0) parts.push(h('p', { class: 'muted' }, 'None yet.'))
+    else {
+      const head = h('tr', {}, h('th', {}, 'Model'), h('th', {}, 'Date'), h('th', {}, 'Unseen calls'), h('th', {}, 'Confident calls'), h('th', {}, 'Result'))
+      const rows = s.models.slice(0, 12).map(m => {
+        const e = m.metrics.edge
+        return h('tr', {},
+          h('td', {}, `v${m.version}`),
+          h('td', {}, dayLabel(m.createdAt)),
+          h('td', {}, `${pctOf(m.metrics.hits, m.metrics.n)} hit, chance ${Math.round(m.metrics.chance * 100)}%`),
+          h('td', {}, e.n ? `${e.hits} of ${e.n} (${pctOf(e.hits, e.n)}), chance ${Math.round(e.chance * 100)}%` : 'none'),
+          h('td', { class: m.adopted ? 'up' : 'muted' }, m.adopted ? 'Adopted' : 'Not adopted'))
+      })
+      parts.push(h('table', { class: 'grid' }, h('thead', {}, head), h('tbody', {}, ...rows)))
+      if (latest) {
+        parts.push(h('p', { class: 'muted' }, latest.verdict))
+        const kinds = Object.entries(latest.metrics.byKind).sort((a, b) => b[1].n - a[1].n)
+        const names: Record<string, string> = { level: 'Floors and ceilings', line: 'Trendlines', volume: 'Busiest prices', yours: 'Your lines', extra: 'Order book walls', swing: 'Last swing', fallback: 'No structure' }
+        parts.push(h('h3', {}, 'Which kinds of target work'))
+        parts.push(h('table', { class: 'grid' },
+          h('thead', {}, h('tr', {}, h('th', {}, 'Target'), h('th', {}, 'Calls'), h('th', {}, 'Hit rate'), h('th', {}, 'Chance'))),
+          h('tbody', {}, ...kinds.map(([k, v]) => h('tr', {},
+            h('td', {}, names[k] ?? k), h('td', {}, String(v.n)),
+            h('td', { class: v.hits / v.n >= v.chance + 0.05 ? 'up' : v.hits / v.n <= v.chance - 0.05 ? 'down' : '' }, pctOf(v.hits, v.n)),
+            h('td', { class: 'muted' }, `${Math.round(v.chance * 100)}%`))))))
+        if (!latest.metrics.byKind.yours) parts.push(h('p', { class: 'muted' }, 'Your own lines join this table once there are calls that targeted them. In replays only lines that already existed at the time count, so lines drawn with hindsight never flatter the score.'))
+      }
+    }
+    body.replaceChildren(...parts)
+  }
+  render()
+  const train = h('button', {
+    class: 'btn outline',
+    onclick: async () => {
+      await api('/api/learn/train', { method: 'POST' })
+      train.textContent = 'Training started'
+      ;(train as HTMLButtonElement).disabled = true
+    }
+  }, s?.status.running ? 'Training…' : 'Train now')
+  if (s?.status.running) (train as HTMLButtonElement).disabled = true
+  foot.append(train, h('button', { class: 'btn primary', onclick: () => closeModal() }, 'Close'))
+  openModal(h('div', { class: 'dialog wide' }, h('h2', {}, 'Learning scoreboard'), body, foot))
 }
 
 const ALERTABLE = new Set(['hline', 'hray', 'trend', 'ray', 'extended', 'arrow', 'channel', 'rect'])
@@ -1342,10 +1477,10 @@ async function boot(): Promise<void> {
       framesSection(frames),
       crowdSection(market, state.symbol, bars),
       eventsSection(market.eventsFor(state.symbol)),
-      recordSection(testRecord, liveRec, state.tf)
+      recordSection(testRecord, liveRec, state.tf, learning, () => void showScoreboard())
     ],
     bannerNote: () => framesBanner(frames),
-    onUpdate: (o, bars) => onOutlookUpdate(o, bars)
+    onUpdate: o => onOutlookUpdate(o)
   })
   alerts = new Alerts(
     () => state.alerts,
@@ -1435,6 +1570,8 @@ async function boot(): Promise<void> {
   syncFeeds()
   void loadFrames()
   setInterval(() => { if (!document.hidden) void loadFrames() }, 2 * 60_000)
+  void loadLearning()
+  setInterval(() => void loadLearning(), 15 * 60_000)
   if (state.scale !== 'normal') chart.overrideYAxis({ paneId: MAIN_PANE, name: state.scale })
   chart.setPeriod(PERIODS[state.tf])
 
@@ -1479,6 +1616,7 @@ async function boot(): Promise<void> {
     saveState()
   }
   $('menu-btn').onclick = () => openPopover($('menu-btn'), [
+    menuItem('Learning scoreboard', () => void showScoreboard()),
     menuItem('Export all drawings…', () => void exportAll()),
     menuItem('Import drawings…', importFile),
     menuSep(),

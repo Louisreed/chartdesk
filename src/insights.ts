@@ -1,7 +1,7 @@
 // Turns market-context numbers into short, plain-English panel sections.
 import type { Bar, Sym, Timeframe } from './api'
 import { isCrypto, MarketContext, type CalendarEvent, type Depth } from './context'
-import { describeFrames, hitRate, type FrameRead, type TrackRecord } from './forecast'
+import { describeFrames, hitRate, type FrameRead, type LiveTally, type TrackRecord } from './forecast'
 import { fmtUsd } from './indicators'
 import { DOWN } from './overlays'
 import type { ExtraLevel } from './structure'
@@ -21,7 +21,7 @@ function section(title: string, ...children: Node[]): HTMLElement {
   return box
 }
 
-function line(text: string, tone: 'up' | 'down' | 'muted' | '' = ''): HTMLElement {
+function line(text: string, tone: 'up' | 'down' | 'muted' | 'link' | '' = ''): HTMLElement {
   return el('p', tone ? `insight-line ${tone}` : 'insight-line', text)
 }
 
@@ -49,28 +49,45 @@ export function framesBanner(frames: FrameRead[] | null): string {
 
 // ------------------------------ track record ------------------------------
 
-export function recordSection(test: TrackRecord | null, live: TrackRecord | null, tf: Timeframe): HTMLElement {
+export interface LearningInfo {
+  version: number | null
+  /** latest training run, adopted or not */
+  latest: { version: number; createdAt: number; verdict: string } | null
+}
+
+export function recordSection(test: TrackRecord | null, live: LiveTally | null, tf: Timeframe, learning: LearningInfo | null, onScoreboard: () => void): HTMLElement {
   const parts: HTMLElement[] = []
+  if (learning?.latest) {
+    const when = new Date(learning.latest.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+    parts.push(line(learning.version !== null
+      ? `Using learned model v${learning.version}. Latest training (${when}): ${learning.latest.verdict}`
+      : `No learned model in use yet. Latest training (${when}): ${learning.latest.verdict}`, learning.version !== null ? 'up' : 'muted'))
+  } else {
+    parts.push(line('The learning loop has not trained yet. It runs once a day while the server is on.', 'muted'))
+  }
+  if (live) {
+    const decided = live.hits + live.misses
+    if (decided + live.open + live.expired === 0) parts.push(line(`No live calls logged for this ${tf} chart yet. The server logs one every few hours for charts on your watchlist.`, 'muted'))
+    else {
+      const rate = decided ? Math.round((live.hits / decided) * 100) : null
+      const chance = Math.round(live.chance * 100)
+      parts.push(line(`Live calls on this chart: ${live.hits} right, ${live.misses} wrong, ${live.open} still playing out${live.expired ? `, ${live.expired} timed out` : ''}.${rate !== null ? ` That is ${rate}% where chance was ${chance}%.` : ''}`,
+        rate === null || decided < 20 ? '' : rate >= chance + 10 ? 'up' : rate <= chance - 10 ? 'down' : ''))
+    }
+  }
   if (!test) parts.push(line('Replaying past calls on this chart…', 'muted'))
   else {
     const rate = hitRate(test)
     const decided = test.hits + test.misses
-    if (rate === null) parts.push(line('Not enough past calls on this chart to judge yet.', 'muted'))
-    else {
+    if (rate !== null) {
       const pct = Math.round(rate * 100)
       const chance = test.chance !== null ? Math.round(test.chance * 100) : null
-      const verdict = chance === null ? '' : pct >= chance + 10 ? ' Better than chance.' : pct <= chance - 10 ? ' Worse than chance: be careful with it here.' : ' About what chance would give.'
-      parts.push(line(`Replayed on past ${tf} bars: ${test.hits} of ${decided} calls reached the next stop before the "wrong if" level (${pct}%).${chance !== null ? ` A coin flip with the same distances would manage about ${chance}%.` : ''}${verdict}`,
-        chance !== null && pct >= chance + 10 ? 'up' : chance !== null && pct <= chance - 10 ? 'down' : ''))
-      if (test.expired > 0) parts.push(line(`${test.expired} more ran out of time without reaching either level.`, 'muted'))
+      parts.push(line(`Plain trend calls replayed on past ${tf} bars: ${test.hits} of ${decided} reached the next stop first (${pct}%)${chance !== null ? `; chance would give about ${chance}%` : ''}.`, 'muted'))
     }
   }
-  if (live) {
-    const decided = live.hits + live.misses
-    if (decided + live.open + live.expired > 0) {
-      parts.push(line(`Since you started using it: ${live.hits} right, ${live.misses} wrong, ${live.open} still playing out${live.expired ? `, ${live.expired} timed out` : ''}.`))
-    }
-  }
+  const link = line('Open the learning scoreboard', 'link')
+  link.addEventListener('click', onScoreboard)
+  parts.push(link)
   return section('How reliable has this been?', ...parts)
 }
 

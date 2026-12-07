@@ -98,10 +98,16 @@ export interface ExtraLevel {
   label: string
 }
 
+/** What a level is, so the learning loop can tell which kinds work. */
+export type LevelKind = 'level' | 'line' | 'volume' | 'yours' | 'extra' | 'swing' | 'fallback'
+
 export interface LadderRow {
   price: number
   label: string
   source: 'yours' | 'auto'
+  kind: LevelKind
+  /** how many times price turned there, for detected levels and lines */
+  touches?: number
   /** price change per bar for sloped lines, 0 for flat levels */
   slope: number
   drawingId?: string
@@ -111,6 +117,33 @@ export interface Scenario {
   price: number
   bars: number
   label: string
+  kind: LevelKind
+  touches: number
+  drawingId?: string
+}
+
+/** A complete call in one direction: where it is going and where it is wrong. */
+export interface Side {
+  dir: 1 | -1
+  target: Scenario
+  stop: Scenario
+  /** random-walk odds of reaching the target before the stop */
+  chance: number
+}
+
+/** The raw readings behind the outlook, kept numeric for logging and learning. */
+export interface Signals {
+  trend: number
+  swing: number
+  momentum: number
+  /** gap between the 20 and 50 bar averages, in typical bars */
+  gap: number
+  /** price against the 200 bar average, in typical bars (0 if too little history) */
+  bigTrend: number
+  /** move over the last 20 bars, in typical bars */
+  ret20: number
+  /** current bar size against its 100 bar average */
+  volRegime: number
 }
 
 export interface Outlook {
@@ -125,6 +158,9 @@ export interface Outlook {
   ladder: LadderRow[]
   target: Scenario | null
   invalidation: Scenario | null
+  signals: Signals
+  /** the best call in each direction, whichever way the bias points */
+  sides: { up: Side | null; down: Side | null }
 }
 
 const SWING = 5
@@ -286,7 +322,7 @@ function userRows(all: Bar[], drawings: Drawing[], periodMs: number): LadderRow[
     if (!d.visible) continue
     const name = d.text?.split('\n')[0]
     const add = (price: number, label: string, slope = 0) => {
-      if (Number.isFinite(price) && price > 0) rows.push({ price, label: name ? `${label}: ${name}` : label, source: 'yours', slope, drawingId: d.id })
+      if (Number.isFinite(price) && price > 0) rows.push({ price, label: name ? `${label}: ${name}` : label, source: 'yours', kind: 'yours', slope, drawingId: d.id })
     }
     if (d.tool === 'hline' || d.tool === 'hray') {
       const v = d.points[0]?.value
@@ -374,19 +410,21 @@ export function analyse(allBars: Bar[], drawings: Drawing[], periodMs: number, e
   const profile = volumeProfile(bars.slice(-300))
   const profileRows: LadderRow[] = profile
     ? [
-        { price: profile.poc, label: 'Busiest price: the most trading happened here', source: 'auto', slope: 0 },
-        ...profile.nodes.map(p => ({ price: p, label: 'Heavy trading zone', source: 'auto' as const, slope: 0 }))
+        { price: profile.poc, label: 'Busiest price: the most trading happened here', source: 'auto', kind: 'volume', slope: 0 },
+        ...profile.nodes.map(p => ({ price: p, label: 'Heavy trading zone', source: 'auto' as const, kind: 'volume' as const, slope: 0 }))
       ]
     : []
   const ladder: LadderRow[] = [
     ...profileRows,
-    ...extras.map(e => ({ price: e.price, label: e.label, source: 'auto' as const, slope: 0 })),
+    ...extras.map(e => ({ price: e.price, label: e.label, source: 'auto' as const, kind: 'extra' as const, slope: 0 })),
     ...userRows(allBars, drawings, periodMs),
-    ...levels.map(l => ({ price: l.price, label: `${l.price > price ? 'Ceiling' : 'Floor'}, price turned here ${l.touches} times`, source: 'auto' as const, slope: 0 })),
+    ...levels.map(l => ({ price: l.price, label: `${l.price > price ? 'Ceiling' : 'Floor'}, price turned here ${l.touches} times`, source: 'auto' as const, kind: 'level' as const, touches: l.touches, slope: 0 })),
     ...lines.map(l => ({
       price: l.valueNow,
       label: `${l.slope >= 0 ? 'Rising' : 'Falling'} ${l.kind === 'support' ? 'floor' : 'ceiling'} line, tested ${l.touches} times`,
       source: 'auto' as const,
+      kind: 'line' as const,
+      touches: l.touches,
       slope: l.slope
     }))
   ].sort((a, b) => b.price - a.price)
@@ -406,7 +444,7 @@ export function analyse(allBars: Bar[], drawings: Drawing[], periodMs: number, e
     let barsAway = Math.abs(row.price - price) / speed
     for (let i = 0; i < 3; i++) barsAway = Math.abs(row.price + row.slope * barsAway - price) / speed
     const eta = Math.max(2, Math.min(60, Math.ceil(barsAway)))
-    return { price: row.price + row.slope * eta, bars: eta, label: row.label }
+    return { price: row.price + row.slope * eta, bars: eta, label: row.label, kind: row.kind, touches: row.touches ?? 0, drawingId: row.drawingId }
   }
   const direction = biasLabel === 'Bullish' ? 1 : biasLabel === 'Bearish' ? -1 : 0
   const farEnough = (rows: LadderRow[], min: number) => rows.find(r => Math.abs(r.price - price) >= min)
@@ -418,20 +456,39 @@ export function analyse(allBars: Bar[], drawings: Drawing[], periodMs: number, e
     if (row && Math.abs(row.price - price) <= range * 5) return scenario(row)
     const swingPoint = (side > 0 ? highs : lows).at(-1)
     if (swingPoint && (swingPoint.price - price) * side >= range * 0.5 && Math.abs(swingPoint.price - price) <= range * 6) {
-      return scenario({ price: swingPoint.price, label: side > 0 ? 'The last peak' : 'The last dip', source: 'auto', slope: 0 })
+      return scenario({ price: swingPoint.price, label: side > 0 ? 'The last peak' : 'The last dip', source: 'auto', kind: 'swing', slope: 0 })
     }
-    return scenario({ price: price + side * range * 3, label: 'Three typical bars against the move', source: 'auto', slope: 0 })
+    return scenario({ price: price + side * range * 3, label: 'Three typical bars against the move', source: 'auto', kind: 'fallback', slope: 0 })
   }
-  if (direction > 0) {
-    target = scenario(farEnough(above, range * 0.75))
-    invalidation = stop(below, -1)
-  } else if (direction < 0) {
-    target = scenario(farEnough(below, range * 0.75))
-    invalidation = stop(above, 1)
+  const makeSide = (dir: 1 | -1): Side | null => {
+    const t = scenario(farEnough(dir > 0 ? above : below, range * 0.75))
+    const st = stop(dir > 0 ? below : above, dir > 0 ? -1 : 1)
+    if (!t || !st) return null
+    const toTarget = Math.abs(t.price - price)
+    const toStop = Math.abs(st.price - price)
+    if (!(toTarget > 0 && toStop > 0)) return null
+    return { dir, target: t, stop: st, chance: toStop / (toTarget + toStop) }
+  }
+  const sides = { up: makeSide(1), down: makeSide(-1) }
+  const chosen = direction > 0 ? sides.up : direction < 0 ? sides.down : null
+  if (chosen) {
+    target = chosen.target
+    invalidation = chosen.stop
+  }
+
+  const clip = (x: number, m = 5) => Math.max(-m, Math.min(m, x))
+  const long = n >= 200 ? ema(bars, 200) : null
+  const avgRange = atr(bars, 100)
+  const signals: Signals = {
+    trend, swing, momentum,
+    gap: clip((fast - slow) / range),
+    bigTrend: long === null ? 0 : clip((price - long) / range, 10),
+    ret20: clip((price - bars[Math.max(0, n - 21)].close) / range, 10),
+    volRegime: avgRange > 0 ? range / avgRange : 1
   }
 
   return {
     price, atr: range, rsi: strength, bias, biasLabel, reasons,
-    levels, lines, ladder, target, invalidation
+    levels, lines, ladder, target, invalidation, signals, sides
   }
 }

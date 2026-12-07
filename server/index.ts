@@ -6,6 +6,11 @@ import { fileURLToPath } from 'node:url'
 import { createServer as createViteServer } from 'vite'
 import * as providers from './providers'
 import * as context from './context'
+import * as learn from './learn/store'
+import type { LiveCall } from './learn/store'
+import { runLive } from './learn/live'
+import { startSchedule, startTraining, trainingRunning } from './learn/schedule'
+import { FEATURE_VERSION } from '../src/learn/model'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DATA = process.env.CHARTDESK_DATA ?? path.join(ROOT, 'data')
@@ -133,28 +138,74 @@ app.get('/api/calendar', wrap(async (_req, res) => {
   res.json(await context.calendar())
 }))
 
-// ------------------------------ outlook track record ------------------------------
+// ------------------------------ learning loop ------------------------------
 
-const CALLS_FILE = path.join(DATA, 'calls.json')
-const MAX_CALLS = 5000
-
-app.get('/api/calls', wrap(async (req, res) => {
-  const calls = await readJson<Array<Record<string, unknown>>>(CALLS_FILE, [])
-  const key = req.query.key ? String(req.query.key) : null
-  const tf = req.query.tf ? String(req.query.tf) : null
-  res.json(calls.filter(c => (!key || c.key === key) && (!tf || c.tf === tf)))
+app.get('/api/learn/model', wrap(async (_req, res) => {
+  const model = await learn.readCurrent()
+  res.json(model && model.featureVersion === FEATURE_VERSION ? model : null)
 }))
 
-app.post('/api/calls', wrap(async (req, res) => {
-  const call = req.body
-  if (!call || typeof call.key !== 'string' || typeof call.at !== 'number') {
-    res.status(400).json({ error: 'A call needs key and at' })
-    return
+interface Tally { hits: number; misses: number; expired: number; open: number; chance: number }
+const tally = (calls: LiveCall[]): Tally => {
+  const t = { hits: 0, misses: 0, expired: 0, open: 0, chance: 0 }
+  for (const c of calls) {
+    if (c.outcome === 'hit') t.hits++
+    else if (c.outcome === 'miss') t.misses++
+    else if (c.outcome === 'expired') t.expired++
+    else t.open++
+    if (c.outcome === 'hit' || c.outcome === 'miss') t.chance += c.chance
   }
-  const calls = await readJson<Array<Record<string, unknown>>>(CALLS_FILE, [])
-  calls.push({ ...call, loggedAt: Date.now() })
-  await writeJsonAtomic(CALLS_FILE, calls.slice(-MAX_CALLS))
-  res.json({ ok: true })
+  const decided = t.hits + t.misses
+  t.chance = decided ? t.chance / decided : 0
+  return t
+}
+
+app.get('/api/learn/series', wrap(async (req, res) => {
+  const key = String(req.query.key ?? '')
+  const tf = String(req.query.tf ?? '')
+  const calls = (await learn.readLive()).filter(c => c.key === key && c.tf === tf && c.chosen)
+  res.json(tally(calls))
+}))
+
+app.get('/api/learn/summary', wrap(async (_req, res) => {
+  const [models, current, status, live] = await Promise.all([learn.readModels(), learn.readCurrent(), learn.readStatus(), learn.readLive()])
+  const shown = live.filter(c => c.chosen)
+  const series = new Map<string, LiveCall[]>()
+  for (const c of shown) {
+    const k = `${c.key}|${c.tf}`
+    if (!series.has(k)) series.set(k, [])
+    series.get(k)!.push(c)
+  }
+  const WEEK = 7 * 86_400_000
+  const weeks = new Map<number, LiveCall[]>()
+  for (const c of shown) {
+    if (c.outcome !== 'hit' && c.outcome !== 'miss') continue
+    const w = Math.floor((c.resolvedAt ?? c.madeAt) / WEEK) * WEEK
+    if (!weeks.has(w)) weeks.set(w, [])
+    weeks.get(w)!.push(c)
+  }
+  res.json({
+    current: current?.version ?? null,
+    status: { ...status, running: trainingRunning() || status.running },
+    models: models.map(({ mean: _m, std: _s, weights: _w, ...rest }) => rest).reverse(),
+    live: {
+      all: tally(shown),
+      yours: tally(live.filter(c => c.targetKind === 'yours')),
+      total: live.length,
+      firstAt: live.reduce((m, c) => Math.min(m, c.madeAt), Infinity),
+      series: [...series].map(([k, calls]) => ({ key: k.split('|')[0], tf: k.split('|')[1], ...tally(calls) }))
+        .sort((a, b) => a.key.localeCompare(b.key) || a.tf.localeCompare(b.tf)),
+      weekly: [...weeks].sort((a, b) => a[0] - b[0]).slice(-26).map(([week, calls]) => ({ week, ...tally(calls) }))
+    }
+  })
+}))
+
+app.post('/api/learn/train', wrap(async (_req, res) => {
+  res.json({ started: await startTraining() })
+}))
+
+app.post('/api/learn/run', wrap(async (_req, res) => {
+  res.json(await runLive())
 }))
 
 app.get('/api/state', wrap(async (_req, res) => {
@@ -243,4 +294,5 @@ app.use(vite.middlewares)
 
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`\n  Chartdesk is running at http://localhost:${PORT}\n  Drawings are saved in ${DRAWINGS}\n`)
+  if (process.env.CHARTDESK_LEARN !== 'off') startSchedule()
 })

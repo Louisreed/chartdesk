@@ -493,3 +493,19 @@ table.keys td:last-child { text-align: right; }
 .alert-log b { display: block; color: var(--text); }
 .alert-log span { color: var(--muted); }
 .menu-item.disabled { opacity: 0.45; cursor: default; }
+
+/* ------------------------------ learning scoreboard ------------------------------ */
+
+.dialog.wide { width: min(760px, 94vw); max-height: 86vh; }
+.scoreboard h3 { margin: 16px 0 6px; font-size: 11px; letter-spacing: 0.6px; text-transform: uppercase; color: var(--muted); }
+.scoreboard p { margin: 6px 0; }
+.scoreboard .up { color: var(--up); }
+.scoreboard .down { color: var(--down); }
+.scoreboard .muted { color: var(--muted); }
+.scoreboard table.grid { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.scoreboard th { text-align: left; font-weight: 500; color: var(--muted); padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.scoreboard td { padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.scoreboard tr.total td { font-weight: 600; }
+.scoreboard .weekly { color: var(--text); margin: 6px 0 10px; }
+.insight .insight-line.link { color: var(--accent); cursor: pointer; }
+.insight .insight-line.link:hover { text-decoration: underline; }

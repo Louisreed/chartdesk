@@ -5,6 +5,7 @@ import type { Bar, Timeframe } from './api'
 import type { Drawing } from './drawings'
 import { DOWN, UP } from './overlays'
 import { analyse, type ExtraLevel, type LadderRow, type Outlook, type Scenario } from './structure'
+import { choose, FEATURE_VERSION, type Learned, type Model } from './learn/model'
 
 const GROUP = 'cd-auto'
 const MIN = 60_000
@@ -41,10 +42,25 @@ export class OutlookView {
   private last: Outlook | null = null
   private lastBars: Bar[] = []
   private story: Story | null = null
+  private model: Model | null = null
+  /** The learned model's pick for the current bars, if a model is in use. */
+  learned: Learned | null = null
   /** When the outlook was last recalculated from fresh bars. */
   updatedAt = 0
 
   constructor(private chart: Chart, private opts: OutlookOptions) {}
+
+  /** Use a newly adopted model, or none. */
+  setModel(model: Model | null): void {
+    const usable = model && model.featureVersion === FEATURE_VERSION ? model : null
+    if (usable?.version === this.model?.version) return
+    this.model = usable
+    this.refresh(true)
+  }
+
+  get modelVersion(): number | null {
+    return this.model?.version ?? null
+  }
 
   setEnabled(on: boolean): void {
     this.enabled = on
@@ -65,10 +81,16 @@ export class OutlookView {
     const periodMs = TF_MS[this.opts.timeframe()]
     const lastClose = bars[bars.length - 1]?.close ?? 0
     const outlook = analyse(bars, this.opts.drawings(), periodMs, this.opts.extraLevels?.(lastClose) ?? [])
+    this.learned = outlook && this.model ? choose(this.model, outlook, periodMs) : null
+    if (outlook && this.learned) {
+      // The learned pick replaces the plain bias: its side, or no call at all without an edge.
+      outlook.target = this.learned.side?.target ?? null
+      outlook.invalidation = this.learned.side?.stop ?? null
+    }
     this.last = outlook
     this.lastBars = bars
     if (outlook) this.updatedAt = Date.now()
-    this.story = outlook ? tellStory(outlook, bars, periodMs, this.opts.ticker(), this.opts.format) : null
+    this.story = outlook ? tellStory(outlook, bars, periodMs, this.opts.ticker(), this.opts.format, this.learned) : null
     this.renderPanel()
     if (outlook) this.opts.onUpdate?.(outlook, bars)
     if (!outlook) {
@@ -80,7 +102,7 @@ export class OutlookView {
     const step = outlook.atr / 10
     const round = (v: number) => Math.round(v / step)
     const signature = JSON.stringify([
-      bars.length, round(outlook.price), outlook.biasLabel,
+      bars.length, round(outlook.price), outlook.biasLabel, this.learned?.dir ?? 'none',
       outlook.levels.map(l => [round(l.price), l.touches]),
       outlook.lines.map(l => [l.i1, round(l.valueNow)]),
       outlook.target && [round(outlook.target.price), outlook.target.bars],
@@ -191,6 +213,9 @@ export class OutlookView {
       kv('Heading to', 'No clear direction yet')
     }
     if (o.invalidation) kv('Wrong if it reaches', `${fmt(o.invalidation.price)} (${pct(o.price, o.invalidation.price)})`)
+    const side = o.target && (o.target.price > o.price ? o.sides.up : o.sides.down)
+    if (this.learned?.side) kv('Gets there first', `${inTen(this.learned.p)} in 10 similar past cases (chance: ${inTen(this.learned.chance)})`)
+    else if (side) kv('Chance odds', `${inTen(side.chance)} in 10 of getting there first`)
     card.append(el('div', 'why', 'Why it reads this way'))
     const list = document.createElement('ul')
     for (const r of o.reasons) list.append(el('li', '', r))
@@ -237,6 +262,8 @@ export class OutlookView {
   }
 }
 
+const inTen = (p: number) => String(Math.round(p * 10))
+
 function pct(from: number, to: number): string {
   const v = ((to - from) / from) * 100
   return `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`
@@ -267,7 +294,7 @@ function span(bars: number, periodMs: number): string {
 }
 
 /** Turn the numbers into a few sentences anyone can follow. */
-function tellStory(o: Outlook, bars: Bar[], periodMs: number, ticker: string, exact: (n: number) => string): Story {
+function tellStory(o: Outlook, bars: Bar[], periodMs: number, ticker: string, exact: (n: number) => string, learned: Learned | null): Story {
   const lines: string[] = []
   // Targets are zones, not exact ticks, so say them as round numbers.
   const fmt = (n: number): string => {
@@ -289,7 +316,16 @@ function tellStory(o: Outlook, bars: Bar[], periodMs: number, ticker: string, ex
   let short: string
   let color = NEUTRAL
 
-  if (o.biasLabel === 'Neutral' || !o.target) {
+  if (learned && !learned.side) {
+    headline = 'No clear read right now'
+    lines.push('In past cases that looked like this one, neither direction did better than chance. Chartdesk would rather say so than guess.')
+    if (above && below) {
+      lines.push(`The nearest levels are about ${fmt(below.price)} below and ${fmt(above.price)} above. A clean break of either is worth watching.`)
+      short = `Between ${fmt(below.price)} and ${fmt(above.price)}, no edge either way.`
+    } else {
+      short = 'No edge either way.'
+    }
+  } else if ((!learned && o.biasLabel === 'Neutral') || !o.target) {
     headline = 'Moving sideways'
     lines.push('There is no clear direction right now. Buyers and sellers are roughly balanced.')
     if (above && below) {
@@ -301,15 +337,27 @@ function tellStory(o: Outlook, bars: Bar[], periodMs: number, ticker: string, ex
   } else {
     const down = o.target.price < o.price
     color = down ? DOWN : UP
+    const againstTrend = learned && o.biasLabel !== 'Neutral' && (o.biasLabel === 'Bearish') !== down
     headline = `${down ? 'Falling' : 'Rising'}, next stop around ${fmt(o.target.price)}`
-    lines.push(down
-      ? 'The trend is down. Sellers are in control: each bounce runs out of steam sooner than the last.'
-      : 'The trend is up. Buyers are in control: each dip gets bought sooner than the last.')
+    if (againstTrend) {
+      headline = `${down ? 'Likely to dip' : 'Likely to bounce'} to around ${fmt(o.target.price)}`
+      lines.push(`The trend is ${down ? 'up' : 'down'}, but past cases like this have more often moved against it from here.`)
+    } else {
+      lines.push(down
+        ? 'The trend is down. Sellers are in control: each bounce runs out of steam sooner than the last.'
+        : 'The trend is up. Buyers are in control: each dip gets bought sooner than the last.')
+    }
     lines.push(`If that carries on, the next place it is likely to ${down ? 'find a floor and pause or bounce' : 'hit a ceiling and pause or pull back'} is around ${fmt(o.target.price)}, which is ${far(o.target.price)}. At the current speed that is ${span(o.target.bars, periodMs)} away.`)
     if (down && o.rsi < 30) lines.push('It has dropped a long way very quickly, so a short bounce upward before any further fall would be normal.')
     if (!down && o.rsi > 70) lines.push('It has climbed a long way very quickly, so a short dip before any further rise would be normal.')
     if (o.invalidation) {
       lines.push(`This view stops being right if price ${down ? 'climbs back above' : 'drops back below'} ${fmt(o.invalidation.price)} (${far(o.invalidation.price)}). That would mean the ${down ? 'fall' : 'rise'} has probably run its course.`)
+    }
+    const side = down ? o.sides.down : o.sides.up
+    if (learned?.side) {
+      lines.push(`In similar past cases, price got there before the "wrong if" level about ${inTen(learned.p)} times in 10. Pure chance would give about ${inTen(learned.chance)} in 10.`)
+    } else if (side) {
+      lines.push(`By pure chance, price gets there before the "wrong if" level about ${inTen(side.chance)} times in 10. Chartdesk has not yet learned anything that reliably beats that, so treat this as a map of levels, not a forecast.`)
     }
     short = `${far(o.target.price)}, ${span(o.target.bars, periodMs)} at this pace.`
   }

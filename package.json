@@ -1,13 +1,16 @@
 {
   "name": "chartdesk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Local charting workstation with unlimited drawings, market context and a live plain-English outlook",
   "type": "module",
   "scripts": {
     "start": "tsx server/index.ts",
     "dev": "tsx watch server/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "learn": "tsx server/learn/train.ts",
+    "service:install": "bash scripts/service.sh install",
+    "service:uninstall": "bash scripts/service.sh uninstall"
   },
   "dependencies": {
     "express": "^5.1.0",

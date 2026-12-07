@@ -1,6 +1,9 @@
 // Checks on the outlook: does it agree across timeframes, and how often has it been right?
-import { api, symKey, type Bar, type Sym, type Timeframe } from './api'
+import { api, type Bar, type Sym, type Timeframe } from './api'
 import { analyse, type Outlook } from './structure'
+
+/** Settled live calls for one chart, from the server's learning log. */
+export interface LiveTally { hits: number; misses: number; expired: number; open: number; chance: number }
 
 const MIN = 60_000
 export const TF_MS: Record<Timeframe, number> = {
@@ -148,50 +151,6 @@ export function backtest(bars: Bar[], periodMs: number, onDone: (r: TrackRecord)
   return () => {
     cancelled = true
   }
-}
-
-// ------------------------------ live log ------------------------------
-
-let lastLogged = new Map<string, Call>()
-
-/** Save a call when the outlook makes a genuinely new one, so its record can be checked later. */
-export async function logCall(sym: Sym, tf: Timeframe, o: Outlook, bars: Bar[]): Promise<void> {
-  if (!o.target || bars.length === 0) return
-  const key = `${symKey(sym)}|${tf}`
-  const call: Call = {
-    key: symKey(sym),
-    tf,
-    at: bars[bars.length - 1].timestamp,
-    price: o.price,
-    target: o.target.price,
-    invalidation: o.invalidation?.price ?? null,
-    eta: o.target.bars
-  }
-  const prev = lastLogged.get(key)
-  const sameSide = prev && (prev.target > prev.price) === (call.target > call.price)
-  if (prev && (prev.at === call.at || (sameSide && Math.abs(prev.target - call.target) < o.atr))) return
-  lastLogged.set(key, call)
-  try {
-    await fetch('/api/calls', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(call) })
-  } catch { /* the record is a nice-to-have */ }
-}
-
-export async function liveRecord(sym: Sym, tf: Timeframe, bars: Bar[]): Promise<TrackRecord> {
-  const calls = await api<Call[]>(`/api/calls?key=${encodeURIComponent(symKey(sym))}&tf=${tf}`)
-  const last = calls[calls.length - 1]
-  if (last) lastLogged.set(`${symKey(sym)}|${tf}`, last)
-  const record = emptyRecord()
-  for (const c of calls) {
-    // Calls older than the loaded history cannot be checked here; skip them.
-    if (bars.length === 0 || c.at < bars[0].timestamp) continue
-    const r = score(c, bars)
-    record[r === 'hit' ? 'hits' : r === 'miss' ? 'misses' : r]++
-  }
-  return record
-}
-
-export function resetLogMemory(): void {
-  lastLogged = new Map()
 }
 
 function lowerBound(bars: Bar[], t: number): number {

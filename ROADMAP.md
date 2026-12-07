@@ -5,8 +5,9 @@ Ideas for Chartdesk that are not built yet, roughly in order of value. Anything 
 ## Next up
 
 - **TradingView drawing importer.** Read a saved TradingView chart layout and bring its drawings across, so moving over does not mean redrawing everything.
-- **Background alerts.** Run alerts in the server so they fire with the browser closed, and send them to a phone through a free service such as ntfy or a Telegram bot.
-- **Outlook tuning from the track record.** Use the replay results to adjust the outlook's settings per market and timeframe, and only show a direction where it has beaten chance.
+- **Background alerts.** The server now runs all the time; move alerts into it so they fire with the browser closed, and send them to a phone through a free service such as ntfy or a Telegram bot.
+- **Crowd and order-book features in the model.** The live log already records the chart; adding funding, open interest, long/short share and order-book walls to each call would let the model learn from them once a few months have been logged (their free history only covers about 30 days).
+- **Per-market models.** Train separately for crypto, stocks and FX once each has enough live calls, and adopt each only where it beats chance.
 - **Options positioning (free).** Deribit's public API gives put/call ratios, implied volatility and max-pain levels for BTC and ETH options.
 - **Coinbase premium (free).** The gap between the Coinbase and Binance price, a common read on US buying demand.
 
