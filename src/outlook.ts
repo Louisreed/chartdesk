@@ -4,7 +4,7 @@ import type { Chart, OverlayCreate } from 'klinecharts'
 import type { Bar, Timeframe } from './api'
 import type { Drawing } from './drawings'
 import { DOWN, UP } from './overlays'
-import { analyse, type LadderRow, type Outlook, type Scenario } from './structure'
+import { analyse, type ExtraLevel, type LadderRow, type Outlook, type Scenario } from './structure'
 
 const GROUP = 'cd-auto'
 const MIN = 60_000
@@ -25,12 +25,21 @@ export interface OutlookOptions {
   onPickDrawing: (id: string) => void
   /** One-line plain-English summary shown over the chart. */
   banner: HTMLElement
+  /** Levels from outside the bars, such as order book walls. */
+  extraLevels?: (price: number) => ExtraLevel[]
+  /** Extra panel sections shown under the main card. */
+  sections?: (o: Outlook, bars: Bar[]) => Array<HTMLElement | null>
+  /** Small extra line for the banner, such as the timeframe arrows. */
+  bannerNote?: () => string
+  /** Called after every recalculation, for alerts and the call log. */
+  onUpdate?: (o: Outlook, bars: Bar[]) => void
 }
 
 export class OutlookView {
   enabled = true
   private signature = ''
   private last: Outlook | null = null
+  private lastBars: Bar[] = []
   private story: Story | null = null
   /** When the outlook was last recalculated from fresh bars. */
   updatedAt = 0
@@ -54,11 +63,14 @@ export class OutlookView {
     }
     const bars = this.chart.getDataList() as unknown as Bar[]
     const periodMs = TF_MS[this.opts.timeframe()]
-    const outlook = analyse(bars, this.opts.drawings(), periodMs)
+    const lastClose = bars[bars.length - 1]?.close ?? 0
+    const outlook = analyse(bars, this.opts.drawings(), periodMs, this.opts.extraLevels?.(lastClose) ?? [])
     this.last = outlook
+    this.lastBars = bars
     if (outlook) this.updatedAt = Date.now()
     this.story = outlook ? tellStory(outlook, bars, periodMs, this.opts.ticker(), this.opts.format) : null
     this.renderPanel()
+    if (outlook) this.opts.onUpdate?.(outlook, bars)
     if (!outlook) {
       this.chart.removeOverlay({ groupId: GROUP })
       this.signature = ''
@@ -135,7 +147,8 @@ export class OutlookView {
     if (this.story) {
       const head = el('b', '', this.story.headline)
       head.style.color = this.story.color
-      banner.replaceChildren(head, el('span', '', this.story.short))
+      const note = this.opts.bannerNote?.() ?? ''
+      banner.replaceChildren(head, el('span', '', this.story.short), ...(note ? [el('span', 'frames-note', note)] : []))
     }
     if (!this.enabled) {
       panel.replaceChildren(el('div', 'empty', 'Outlook is off. Turn it on with the Outlook button above the chart.'))
@@ -206,9 +219,21 @@ export class OutlookView {
 
     const head = el('div', 'section-head')
     head.append(el('span', '', 'Levels around price'))
+    const extra = (this.opts.sections?.(o, this.lastBars) ?? []).filter((x): x is HTMLElement => !!x)
+    const scroll = panel.scrollTop
     panel.replaceChildren(
-      card, head, ...above.map(row), now, ...below.map(row),
+      card, ...extra, head, ...above.map(row), now, ...below.map(row),
       el('div', 'note', 'A floor is a price where falls have stopped before. A ceiling is a price where rises have stopped before. Orange dots are your own lines; grey dots are found automatically. Everything here is recalculated as the price moves. It describes the most likely next stop from the pattern so far, and patterns do break.'))
+    panel.scrollTop = scroll
+  }
+
+  /** Re-render the panel without recalculating, for when side data arrives. */
+  repaint(): void {
+    this.renderPanel()
+  }
+
+  get current(): Outlook | null {
+    return this.last
   }
 }
 

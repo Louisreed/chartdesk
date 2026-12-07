@@ -21,6 +21,8 @@ export interface Drawing {
   createdAt: number
   /** timeframe it was drawn on, for reference */
   tf?: string
+  /** notify when price crosses this line */
+  alert?: boolean
 }
 
 export interface IndexEntry {
@@ -84,7 +86,7 @@ export class DrawingManager {
     this.undoStack = []
     this.redoStack = []
     this.select(null)
-    this.chart.removeOverlay()
+    this.clearOwnOverlays()
     try {
       const saved = await api<Drawing[]>(`/api/drawings/${encodeURIComponent(symKey(sym))}`)
       if (this.sym !== sym) return
@@ -118,10 +120,17 @@ export class DrawingManager {
 
   // ----------------------------- rendering -----------------------------
 
+  /** Remove the user's drawings from the chart, leaving app-made layers (outlook, events) alone. */
+  private clearOwnOverlays(): void {
+    for (const o of this.chart.getOverlays()) {
+      if (!o.groupId.startsWith('cd-')) this.chart.removeOverlay({ id: o.id })
+    }
+  }
+
   /** Rebuild every overlay from the list. */
   render(): void {
     this.progressId = null
-    this.chart.removeOverlay()
+    this.clearOwnOverlays()
     if (this.list.length > 0) this.chart.createOverlay(this.list.map(d => this.toOverlay(d)))
     if (this.activeTool) this.beginOverlay(this.activeTool)
   }
@@ -305,7 +314,7 @@ export class DrawingManager {
     this.hooks.onChange()
   }
 
-  update(id: string, patch: Partial<Pick<Drawing, 'lock' | 'visible' | 'text'>> & { props?: Partial<DrawingProps> }): void {
+  update(id: string, patch: Partial<Pick<Drawing, 'lock' | 'visible' | 'text' | 'alert'>> & { props?: Partial<DrawingProps> }): void {
     const d = this.get(id)
     if (!d) return
     this.mutate(() => {
@@ -313,6 +322,7 @@ export class DrawingManager {
       if (patch.lock !== undefined) d.lock = patch.lock
       if (patch.visible !== undefined) d.visible = patch.visible
       if (patch.text !== undefined) d.text = patch.text || undefined
+      if (patch.alert !== undefined) d.alert = patch.alert || undefined
     })
     this.refreshOverlay(d)
     if (this.selectedId === id) this.hooks.onSelect(d)

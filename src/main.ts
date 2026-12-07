@@ -4,6 +4,11 @@ import { api, debounce, putJson, symKey, TIMEFRAMES, type Bar, type Quote, type 
 import { createDataLoader, PERIODS } from './datafeed'
 import { DrawingManager, type Drawing, type IndexEntry } from './drawings'
 import { OutlookView } from './outlook'
+import { isCrypto, MarketContext } from './context'
+import { bindContext, CONTEXT_INDICATORS, refreshContextIndicators, registerContextIndicators } from './indicators'
+import { backtest, liveRecord, logCall, readFrames, TF_MS, type FrameRead, type TrackRecord } from './forecast'
+import { Alerts, type AlertSettings } from './alerts'
+import { crowdSection, eventsSection, framesBanner, framesSection, recordSection, renderMarkets, upcoming, wallsFrom } from './insights'
 import {
   DEFAULT_PROPS, DOWN, GROUPS, icon, registerCustomOverlays, TOOL_BY_ID, TOOLS, UP, withAlpha,
   type DrawingProps, type Tool
@@ -31,8 +36,9 @@ interface AppState {
   toolDefaults: Record<string, Partial<DrawingProps>>
   lastTool: Record<string, string>
   sideOpen: boolean
-  sideTab: 'watchlist' | 'drawings' | 'outlook'
+  sideTab: 'watchlist' | 'drawings' | 'outlook' | 'markets'
   outlook: boolean
+  alerts: AlertSettings
 }
 
 const sym = (source: Sym['source'], ticker: string, name: string, exchange: string, type: string, pricePrecision = 2): Sym =>
@@ -62,13 +68,20 @@ const DEFAULT_STATE: AppState = {
   lastTool: {},
   sideOpen: true,
   sideTab: 'watchlist',
-  outlook: true
+  outlook: true,
+  alerts: { allLines: false, outlook: true, sound: true }
 }
 
 let state: AppState = structuredClone(DEFAULT_STATE)
 let chart: Chart
 let drawings: DrawingManager
 let outlook: OutlookView
+const market = new MarketContext()
+let alerts: Alerts
+let frames: FrameRead[] | null = null
+let testRecord: TrackRecord | null = null
+let liveRec: TrackRecord | null = null
+let cancelBacktest: (() => void) | null = null
 let needsRender = false
 let index: IndexEntry[] = []
 let lastPrice: number | null = null
@@ -118,7 +131,8 @@ const ICONS = {
   panel: `<rect x="3" y="4" width="14" height="12" rx="1.5"/><path d="M12.5 4v12"/>`,
   clone: `<rect x="7" y="7" width="9" height="9" rx="1.2"/><path d="M4 13V5a1 1 0 011-1h8"/>`,
   close: `<path d="M5 5l10 10M15 5L5 15"/>`,
-  text: `<path d="M5 5h10M10 5v11M8 16h4"/>`
+  text: `<path d="M5 5h10M10 5v11M8 16h4"/>`,
+  bell: `<path d="M5.5 13.5V9a4.5 4.5 0 019 0v4.5l1.5 1.5h-12z"/><path d="M8.5 17a1.6 1.6 0 003 0"/>`
 }
 
 const PALETTE = ['#f5a524', '#e5534b', '#2fbf8f', '#3ba7c4', '#5b8def', '#a371f7', '#d264b6', '#dfe4ee', '#6b7486']
@@ -337,12 +351,19 @@ const INDICATORS: Array<{ name: string; label: string; main?: boolean }> = [
   { name: 'EMV', label: 'Ease of movement' },
   { name: 'PVT', label: 'Price volume trend' }
 ]
-const INDICATOR_BY_NAME = new Map(INDICATORS.map(i => [i.name, i]))
+const INDICATOR_BY_NAME = new Map<string, { name: string; label: string; main?: boolean; cryptoOnly?: boolean }>([
+  ...INDICATORS.map(i => [i.name, i] as const),
+  ...CONTEXT_INDICATORS.map(i => [i.name, i] as const)
+])
+const CONTEXT_BY_NAME = new Map(CONTEXT_INDICATORS.map(i => [i.name, i]))
 const MAIN_PANE = 'candle_pane'
 
 function addIndicator(ind: IndicatorState): void {
   const def = INDICATOR_BY_NAME.get(ind.name)
   if (!def) return
+  // Futures and sentiment data only exist for crypto; skip them elsewhere.
+  if (def.cryptoOnly && !isCrypto(state.symbol)) return
+  if (chart.getIndicators({ name: ind.name }).length > 0) return
   const create = { name: ind.name, ...(ind.params?.length ? { calcParams: ind.params } : {}) }
   if (def.main) chart.createIndicator({ ...create, paneId: MAIN_PANE }, true)
   else chart.createIndicator(create)
@@ -358,7 +379,31 @@ function toggleIndicator(name: string): void {
     state.indicators.push(ind)
     addIndicator(ind)
   }
+  syncFeeds()
   saveState()
+}
+
+/** Tell the context store which feeds the visible layers need. */
+function syncFeeds(): void {
+  const active = new Set(state.indicators.map(i => i.name))
+  const crypto = isCrypto(state.symbol)
+  for (const feed of ['derivs', 'depth', 'liquidations'] as const) {
+    market.want(feed, crypto && CONTEXT_INDICATORS.some(i => active.has(i.name) && i.feeds.includes(feed)))
+  }
+  // The outlook's crowd section reads derivatives even without a panel open.
+  if (crypto && state.outlook) market.want('derivs', true)
+}
+
+/** After a symbol change: drop crypto-only layers on non-crypto symbols and bring them back on crypto. */
+function syncContextIndicators(): void {
+  for (const def of CONTEXT_INDICATORS) {
+    if (!def.cryptoOnly) continue
+    const on = state.indicators.some(i => i.name === def.name)
+    const shown = chart.getIndicators({ name: def.name }).length > 0
+    if (shown && (!on || !isCrypto(state.symbol))) chart.removeIndicator({ name: def.name })
+    if (on && isCrypto(state.symbol) && !shown) addIndicator({ name: def.name })
+  }
+  syncFeeds()
 }
 
 function setIndicatorParams(name: string, raw: string): void {
@@ -407,6 +452,22 @@ function showIndicatorMenu(): void {
     }
     section('On the price chart', true)
     section('In a panel below', false)
+    nodes.push(h('div', { class: 'menu-head' }, 'Market context'))
+    const crypto = isCrypto(state.symbol)
+    for (const def of CONTEXT_INDICATORS) {
+      const active = state.indicators.some(i => i.name === def.name)
+      const off = def.cryptoOnly && !crypto
+      const row = h('div', { class: `menu-item${active ? ' on' : ''}${off ? ' disabled' : ''}`, title: off ? 'Only available for crypto pairs' : '' },
+        h('span', { class: 'check' }, active ? '✓' : ''),
+        h('span', {}, def.label),
+        h('span', { class: 'muted' }, def.cryptoOnly ? (off ? 'crypto only' : 'crypto') : def.main ? 'on chart' : ''))
+      row.addEventListener('click', () => {
+        if (off) return
+        toggleIndicator(def.name)
+        $('popover').replaceChildren(...build())
+      })
+      nodes.push(row)
+    }
     return nodes
   }
   openPopover($('indicators-btn'), build())
@@ -462,6 +523,11 @@ function setTimeframe(tf: Timeframe): void {
   if (tf === state.tf) return
   state.tf = tf
   needsRender = true
+  dataReady = false
+  alerts.reset()
+  testRecord = null
+  liveRec = null
+  market.setSymbol(state.symbol, tf)
   saveState()
   renderTopbar()
   chart.setPeriod(PERIODS[tf])
@@ -471,6 +537,14 @@ async function openSymbol(next: Sym): Promise<void> {
   state.symbol = next
   lastPrice = null
   needsRender = true
+  dataReady = false
+  testRecord = null
+  liveRec = null
+  frames = null
+  alerts?.reset()
+  market.setSymbol(next, state.tf)
+  syncContextIndicators()
+  void loadFrames()
   saveState()
   renderTopbar()
   renderWatchlist()
@@ -723,7 +797,8 @@ async function removeAllDrawings(): Promise<void> {
 function setSideTab(tab: AppState['sideTab']): void {
   state.sideTab = tab
   for (const b of document.querySelectorAll<HTMLElement>('#side .tab')) b.classList.toggle('on', b.dataset.tab === tab)
-  for (const name of ['watchlist', 'drawings', 'outlook']) $(`tab-${name}`).hidden = tab !== name
+  for (const name of ['watchlist', 'drawings', 'outlook', 'markets']) $(`tab-${name}`).hidden = tab !== name
+  if (tab === 'markets') paintMarkets()
   saveState()
 }
 
@@ -845,6 +920,7 @@ function renderFloatBar(d: Drawing | null): void {
     }
   }
   if (tool.textual) parts.push(btn(d.tool === 'text' ? 'Edit text' : 'Add a label', ICONS.text, false, () => void drawings.editText(d.id)))
+  if (ALERTABLE.has(d.tool)) parts.push(btn(d.alert ? 'Alert is on: click to turn off' : 'Alert me when price crosses', ICONS.bell, !!d.alert, () => toggleBell(d)))
   parts.push(
     h('div', { class: 'sep' }),
     btn('Duplicate', ICONS.clone, false, () => drawings.clone(d.id)),
@@ -868,6 +944,7 @@ function showDrawingMenu(d: Drawing, x: number, y: number): void {
   openPopover({ x, y }, [
     h('div', { class: 'menu-head' }, tool.label),
     tool.textual ? menuItem(d.tool === 'text' ? 'Edit text' : 'Edit label', () => void drawings.editText(d.id), { iconBody: ICONS.text }) : null as never,
+    ALERTABLE.has(d.tool) ? menuItem(d.alert ? 'Stop alerting on this line' : 'Alert me when price crosses', () => toggleBell(d), { iconBody: ICONS.bell, on: !!d.alert }) : null as never,
     menuItem('Duplicate', () => drawings.clone(d.id), { iconBody: ICONS.clone }),
     menuItem(d.lock ? 'Unlock' : 'Lock in place', () => drawings.update(d.id, { lock: !d.lock }), { iconBody: ICONS.pin }),
     menuItem('Hide', () => drawings.update(d.id, { visible: false }), { iconBody: ICONS.eyeOff }),
@@ -984,7 +1061,128 @@ function updateTitle(): void {
 }
 
 // The outlook follows the market: edits redraw it straight away, ticks at most every 1.5s.
-const scheduleOutlook = debounce(() => outlook?.refresh(true), 120)
+const scheduleOutlook = debounce(() => {
+  outlook?.refresh(true)
+  drawEvents()
+}, 120)
+
+// ------------------------------ looking-glass extras ------------------------------
+
+function paintMarkets(): void {
+  if (state.sideTab !== 'markets') return
+  renderMarkets($('tab-markets'), market, state.symbol, price => formatPrice(price, quotePrecision(price)))
+}
+
+let framesToken = 0
+async function loadFrames(): Promise<void> {
+  const token = ++framesToken
+  const sym = state.symbol
+  const result = await readFrames(sym)
+  if (token !== framesToken || sym !== state.symbol) return
+  frames = result
+  outlook.repaint()
+}
+
+/** Replay the outlook on the loaded history and fetch the record of live calls. */
+function checkRecord(): void {
+  cancelBacktest?.()
+  const bars = chart.getDataList() as unknown as Bar[]
+  const sym = state.symbol
+  const tf = state.tf
+  if (bars.length < 150) {
+    testRecord = { hits: 0, misses: 0, expired: 0, open: 0, chance: null }
+    outlook.repaint()
+    return
+  }
+  cancelBacktest = backtest(bars.slice(), TF_MS[tf], r => {
+    if (sym !== state.symbol || tf !== state.tf) return
+    testRecord = r
+    outlook.repaint()
+  })
+  liveRecord(sym, tf, bars).then(r => {
+    if (sym !== state.symbol || tf !== state.tf) return
+    liveRec = r
+    outlook.repaint()
+  }).catch(() => { /* no record yet */ })
+}
+
+const INTRADAY: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '2h', '4h']
+
+/** Mark this week's important news on intraday charts. */
+function drawEvents(): void {
+  chart.removeOverlay({ groupId: 'cd-events' })
+  if (!INTRADAY.includes(state.tf)) return
+  const bars = chart.getDataList()
+  const last = bars[bars.length - 1]
+  if (!last) return
+  const events = upcoming(market.eventsFor(state.symbol)).filter(e => e.impact === 'High')
+  if (events.length === 0) return
+  chart.createOverlay(events.map((e, i) => ({
+    name: 'cdEvent',
+    id: `event_${i}`,
+    groupId: 'cd-events',
+    lock: true,
+    zLevel: -20,
+    points: [{ timestamp: e.t, value: last.close }],
+    extendData: { text: `${e.country} ${e.title}`, color: '#e5534b' }
+  })))
+}
+
+function toast(title: string, body: string): void {
+  const node = h('div', { class: 'toast' }, h('b', {}, title), h('span', {}, body))
+  $('toasts').append(node)
+  setTimeout(() => node.remove(), 9000)
+  node.addEventListener('click', () => node.remove())
+}
+
+const lastLogAt = new Map<string, number>()
+/** False between asking for a new symbol or timeframe and its bars arriving, so stale bars never trigger alerts. */
+let dataReady = false
+function onOutlookUpdate(o: Parameters<NonNullable<ConstructorParameters<typeof OutlookView>[1]['onUpdate']>>[0], bars: Bar[]): void {
+  if (!dataReady) return
+  alerts.check(state.symbol.ticker, o, price => formatPrice(price, state.symbol.pricePrecision))
+  const now = Date.now()
+  const key = `${symKey(state.symbol)}|${state.tf}`
+  if (now - (lastLogAt.get(key) ?? 0) > 30_000) {
+    lastLogAt.set(key, now)
+    void logCall(state.symbol, state.tf, o, bars)
+  }
+}
+
+const ALERTABLE = new Set(['hline', 'hray', 'trend', 'ray', 'extended', 'arrow', 'channel', 'rect'])
+
+function toggleBell(d: Drawing): void {
+  drawings.update(d.id, { alert: !d.alert })
+  if (!d.alert) return
+  void alerts.permission()
+  toast('Alert set', `You will be told when ${state.symbol.ticker} crosses this line while Chartdesk is open.`)
+}
+
+function showAlertsMenu(): void {
+  const toggle = (label: string, key: keyof AlertSettings, note?: string) => {
+    const on = state.alerts[key]
+    const row = h('div', { class: `menu-item${on ? ' on' : ''}` }, h('span', { class: 'check' }, on ? '✓' : ''), h('span', {}, label))
+    row.addEventListener('click', () => {
+      state.alerts[key] = !state.alerts[key]
+      saveState()
+      if (state.alerts[key]) void alerts.permission()
+      showAlertsMenu()
+    })
+    return note ? [row, h('div', { class: 'menu-note' }, note)] : [row]
+  }
+  const log = alerts.log.slice(0, 6).map(e => h('div', { class: 'alert-log' },
+    h('b', {}, e.title), h('span', {}, `${new Date(e.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })} · ${e.body}`)))
+  const permission = 'Notification' in window ? Notification.permission : 'unsupported'
+  openPopover($('alerts-btn'), [
+    h('div', { class: 'menu-head' }, 'Alerts'),
+    ...toggle('When price crosses any of my lines', 'allLines', 'Off: only lines you put a bell on (right-click a line, or use the bell in its style bar).'),
+    ...toggle('When the outlook changes or a level is reached', 'outlook'),
+    ...toggle('Play a sound', 'sound'),
+    menuItem('Send a test alert', () => void alerts.test()),
+    h('div', { class: 'menu-note' }, `Alerts work while Chartdesk is open in a browser tab${permission === 'denied' ? '. Desktop notifications are blocked in this browser, so they show inside the app only.' : '.'}`),
+    ...(log.length ? [h('div', { class: 'menu-head' }, 'Recent'), ...log] : [])
+  ])
+}
 let outlookTickAt = 0
 function tickOutlook(): void {
   const now = performance.now()
@@ -1088,14 +1286,17 @@ async function boot(): Promise<void> {
     if (!TIMEFRAMES.includes(state.tf)) state.tf = '1D'
     if (!Array.isArray(state.watchlist)) state.watchlist = structuredClone(DEFAULT_STATE.watchlist)
     if (!Array.isArray(state.indicators)) state.indicators = []
+    state.alerts = { ...DEFAULT_STATE.alerts, ...state.alerts }
     // Point the active symbol at its watchlist entry so the two stay in step.
     state.symbol = state.watchlist.find(w => symKey(w) === symKey(state.symbol)) ?? state.symbol
   } catch { /* first run, or the server has no state yet */ }
 
   document.documentElement.dataset.theme = state.theme
   registerCustomOverlays()
+  registerContextIndicators()
 
-  const created = init($('chart'), { styles: state.theme })
+  // Keep lower panels compact so the price chart stays the star even with several open.
+  const created = init($('chart'), { styles: state.theme, layout: { pane: { height: 72, minHeight: 40 } } })
   if (!created) throw new Error('Chart failed to initialise')
   chart = created
   chart.setStyles(chartStyles())
@@ -1135,6 +1336,35 @@ async function boot(): Promise<void> {
     onPickDrawing: id => {
       const d = drawings.get(id)
       if (d) goToDrawing(d)
+    },
+    extraLevels: price => state.indicators.some(i => i.name === 'CD_DEPTH') ? wallsFrom(market.depth, price) : [],
+    sections: (_o, bars) => [
+      framesSection(frames),
+      crowdSection(market, state.symbol, bars),
+      eventsSection(market.eventsFor(state.symbol)),
+      recordSection(testRecord, liveRec, state.tf)
+    ],
+    bannerNote: () => framesBanner(frames),
+    onUpdate: (o, bars) => onOutlookUpdate(o, bars)
+  })
+  alerts = new Alerts(
+    () => state.alerts,
+    () => new Set(drawings.list.filter(d => d.alert).map(d => d.id)),
+    entry => toast(entry.title, entry.body)
+  )
+  bindContext(market, () => TF_MS[state.tf])
+  market.on(() => {
+    refreshContextIndicators(chart)
+    outlook.refresh()
+    paintMarkets()
+  })
+  let eventsShown = ''
+  market.on(() => {
+    // Redraw news markers only when the calendar itself changes.
+    const sig = String(market.calendar.length) + state.tf
+    if (sig !== eventsShown) {
+      eventsShown = sig
+      drawEvents()
     }
   })
   outlook.enabled = state.outlook
@@ -1160,7 +1390,13 @@ async function boot(): Promise<void> {
         drawings.render()
       }
       // Rendering drawings clears the chart's overlays, so always redraw the outlook after it.
+      if (!dataReady) {
+        dataReady = true
+        alerts.reset()
+      }
       outlook.refresh(true)
+      drawEvents()
+      checkRecord()
       const bars = chart.getDataList()
       lastPrice = bars[bars.length - 1]?.close ?? null
       updateTitle()
@@ -1193,7 +1429,12 @@ async function boot(): Promise<void> {
     onGap: () => chart.resetData()
   }))
 
+  market.setSymbol(state.symbol, state.tf)
+  market.start()
   for (const ind of state.indicators) addIndicator(ind)
+  syncFeeds()
+  void loadFrames()
+  setInterval(() => { if (!document.hidden) void loadFrames() }, 2 * 60_000)
   if (state.scale !== 'normal') chart.overrideYAxis({ paneId: MAIN_PANE, name: state.scale })
   chart.setPeriod(PERIODS[state.tf])
 
@@ -1201,6 +1442,8 @@ async function boot(): Promise<void> {
   $('undo-btn').innerHTML = icon(ICONS.undo)
   $('redo-btn').innerHTML = icon(ICONS.redo)
   $('shot-btn').innerHTML = icon(ICONS.camera)
+  $('alerts-btn').innerHTML = icon(ICONS.bell)
+  $('alerts-btn').onclick = showAlertsMenu
   $('theme-btn').innerHTML = icon(ICONS.theme)
   $('menu-btn').innerHTML = icon(ICONS.menu)
   $('side-btn').innerHTML = icon(ICONS.panel)
@@ -1213,6 +1456,7 @@ async function boot(): Promise<void> {
   $('outlook-btn').onclick = () => {
     state.outlook = !state.outlook
     outlook.setEnabled(state.outlook)
+    syncFeeds()
     if (state.outlook) {
       state.sideOpen = true
       $('app').classList.remove('side-closed')

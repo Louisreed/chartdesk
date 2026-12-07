@@ -25,6 +25,79 @@ export interface AutoLine {
   valueNow: number
 }
 
+export interface ProfileBin {
+  low: number
+  high: number
+  volume: number
+  /** volume on bars that closed up */
+  upVolume: number
+}
+
+export interface VolumeProfile {
+  bins: ProfileBin[]
+  /** price with the most volume traded */
+  poc: number
+  /** the range holding 70% of the volume */
+  valueLow: number
+  valueHigh: number
+  /** other local volume peaks, strongest first */
+  nodes: number[]
+}
+
+/** How much traded at each price over the given bars, spreading each bar's volume across its range. */
+export function volumeProfile(bars: Bar[], binCount = 48): VolumeProfile | null {
+  if (bars.length < 5) return null
+  let lo = Infinity
+  let hi = -Infinity
+  for (const b of bars) {
+    if (b.low < lo) lo = b.low
+    if (b.high > hi) hi = b.high
+  }
+  if (!(hi > lo)) return null
+  const step = (hi - lo) / binCount
+  const bins: ProfileBin[] = Array.from({ length: binCount }, (_, i) => ({ low: lo + i * step, high: lo + (i + 1) * step, volume: 0, upVolume: 0 }))
+  for (const b of bars) {
+    const v = b.volume || 0
+    if (!(v > 0)) continue
+    const first = Math.max(0, Math.min(binCount - 1, Math.floor((b.low - lo) / step)))
+    const last = Math.max(0, Math.min(binCount - 1, Math.floor((b.high - lo) / step)))
+    const share = v / (last - first + 1)
+    const up = b.close >= b.open
+    for (let i = first; i <= last; i++) {
+      bins[i].volume += share
+      if (up) bins[i].upVolume += share
+    }
+  }
+  const total = bins.reduce((sum, b) => sum + b.volume, 0)
+  if (!(total > 0)) return null
+  let pocIndex = 0
+  for (let i = 1; i < binCount; i++) if (bins[i].volume > bins[pocIndex].volume) pocIndex = i
+  // Grow the value area outward from the busiest price until it holds 70% of volume.
+  let a = pocIndex
+  let z = pocIndex
+  let inside = bins[pocIndex].volume
+  while (inside < total * 0.7 && (a > 0 || z < binCount - 1)) {
+    const below = a > 0 ? bins[a - 1].volume : -1
+    const above = z < binCount - 1 ? bins[z + 1].volume : -1
+    if (above >= below) inside += bins[++z].volume
+    else inside += bins[--a].volume
+  }
+  const mid = (i: number) => (bins[i].low + bins[i].high) / 2
+  const peaks: number[] = []
+  for (let i = 1; i < binCount - 1; i++) {
+    if (i === pocIndex) continue
+    if (bins[i].volume > bins[i - 1].volume && bins[i].volume >= bins[i + 1].volume && bins[i].volume > bins[pocIndex].volume * 0.45) peaks.push(i)
+  }
+  peaks.sort((x, y) => bins[y].volume - bins[x].volume)
+  return { bins, poc: mid(pocIndex), valueLow: bins[a].low, valueHigh: bins[z].high, nodes: peaks.slice(0, 3).map(mid) }
+}
+
+/** Extra levels supplied from outside the bars, such as order book walls. */
+export interface ExtraLevel {
+  price: number
+  label: string
+}
+
 export interface LadderRow {
   price: number
   label: string
@@ -55,6 +128,8 @@ export interface Outlook {
 }
 
 const SWING = 5
+
+const lowerFirst = (s: string) => s.charAt(0).toLowerCase() + s.slice(1)
 
 function atr(bars: Bar[], n = 14): number {
   if (bars.length < 2) return 0
@@ -246,7 +321,7 @@ function userRows(all: Bar[], drawings: Drawing[], periodMs: number): LadderRow[
   return rows
 }
 
-export function analyse(allBars: Bar[], drawings: Drawing[], periodMs: number): Outlook | null {
+export function analyse(allBars: Bar[], drawings: Drawing[], periodMs: number, extras: ExtraLevel[] = []): Outlook | null {
   if (allBars.length < 60) return null
   const bars = allBars
   const n = bars.length
@@ -296,7 +371,16 @@ export function analyse(allBars: Bar[], drawings: Drawing[], periodMs: number): 
   const biasLabel = bias > 0.25 ? 'Bullish' : bias < -0.25 ? 'Bearish' : 'Neutral'
 
   // ------------------------------ ladder ------------------------------
+  const profile = volumeProfile(bars.slice(-300))
+  const profileRows: LadderRow[] = profile
+    ? [
+        { price: profile.poc, label: 'Busiest price: the most trading happened here', source: 'auto', slope: 0 },
+        ...profile.nodes.map(p => ({ price: p, label: 'Heavy trading zone', source: 'auto' as const, slope: 0 }))
+      ]
+    : []
   const ladder: LadderRow[] = [
+    ...profileRows,
+    ...extras.map(e => ({ price: e.price, label: e.label, source: 'auto' as const, slope: 0 })),
     ...userRows(allBars, drawings, periodMs),
     ...levels.map(l => ({ price: l.price, label: `${l.price > price ? 'Ceiling' : 'Floor'}, price turned here ${l.touches} times`, source: 'auto' as const, slope: 0 })),
     ...lines.map(l => ({
@@ -311,8 +395,8 @@ export function analyse(allBars: Bar[], drawings: Drawing[], periodMs: number): 
   const above = ladder.filter(r => r.price > price).sort((a, b) => a.price - b.price)
   const nearBelow = below[0]
   const nearAbove = above[0]
-  if (nearBelow && price - nearBelow.price < range * 0.75) reasons.push(`Price is resting right on a floor: ${nearBelow.label.toLowerCase()}`)
-  if (nearAbove && nearAbove.price - price < range * 0.75) reasons.push(`Price is pushing right up against a ceiling: ${nearAbove.label.toLowerCase()}`)
+  if (nearBelow && price - nearBelow.price < range * 0.75) reasons.push(`Price is resting right on a floor: ${lowerFirst(nearBelow.label)}`)
+  if (nearAbove && nearAbove.price - price < range * 0.75) reasons.push(`Price is pushing right up against a ceiling: ${lowerFirst(nearAbove.label)}`)
 
   // --------------------------- target and invalidation ---------------------------
   const speed = Math.max(Math.abs(price - bars[Math.max(0, n - 11)].close) / 10, range * 0.25)

@@ -25,6 +25,7 @@
       <button id="undo-btn" class="icon-btn" title="Undo (⌘Z)"></button>
       <button id="redo-btn" class="icon-btn" title="Redo (⇧⌘Z)"></button>
       <div class="sep"></div>
+      <button id="alerts-btn" class="icon-btn" title="Alerts"></button>
       <button id="shot-btn" class="icon-btn" title="Save chart image"></button>
       <button id="theme-btn" class="icon-btn" title="Light / dark"></button>
       <button id="menu-btn" class="icon-btn" title="Export, import, shortcuts"></button>
@@ -45,10 +46,12 @@
         <button data-tab="watchlist" class="tab">Watchlist</button>
         <button data-tab="drawings" class="tab">Drawings <span id="drawings-badge" class="badge">0</span></button>
         <button data-tab="outlook" class="tab">Outlook</button>
+        <button data-tab="markets" class="tab">Markets</button>
       </div>
       <div id="tab-watchlist" class="tab-body"></div>
       <div id="tab-drawings" class="tab-body" hidden></div>
       <div id="tab-outlook" class="tab-body" hidden></div>
+      <div id="tab-markets" class="tab-body" hidden></div>
     </aside>
 
     <footer id="status">
@@ -63,6 +66,7 @@
 
   <div id="popover" class="popover" hidden></div>
   <div id="modal" class="modal" hidden></div>
+  <div id="toasts"></div>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

@@ -5,6 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer as createViteServer } from 'vite'
 import * as providers from './providers'
+import * as context from './context'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DATA = process.env.CHARTDESK_DATA ?? path.join(ROOT, 'data')
@@ -103,6 +104,57 @@ app.get('/api/bars', wrap(async (req, res) => {
 app.get('/api/quotes', wrap(async (req, res) => {
   const keys = String(req.query.keys ?? '').split(',').filter(Boolean)
   res.json(await providers.quotes(keys))
+}))
+
+// ------------------------------ market context ------------------------------
+
+app.get('/api/derivatives', wrap(async (req, res) => {
+  const tf = req.query.tf
+  if (!providers.isTimeframe(tf)) {
+    res.status(400).json({ error: `Unsupported timeframe ${String(tf)}` })
+    return
+  }
+  res.json(await context.derivatives(String(req.query.ticker), tf))
+}))
+
+app.get('/api/fear-greed', wrap(async (_req, res) => {
+  res.json(await context.fearGreed())
+}))
+
+app.get('/api/depth', wrap(async (req, res) => {
+  res.json(await context.depth(String(req.query.ticker)))
+}))
+
+app.get('/api/liquidations', wrap(async (req, res) => {
+  res.json(await context.liquidations(String(req.query.base)))
+}))
+
+app.get('/api/calendar', wrap(async (_req, res) => {
+  res.json(await context.calendar())
+}))
+
+// ------------------------------ outlook track record ------------------------------
+
+const CALLS_FILE = path.join(DATA, 'calls.json')
+const MAX_CALLS = 5000
+
+app.get('/api/calls', wrap(async (req, res) => {
+  const calls = await readJson<Array<Record<string, unknown>>>(CALLS_FILE, [])
+  const key = req.query.key ? String(req.query.key) : null
+  const tf = req.query.tf ? String(req.query.tf) : null
+  res.json(calls.filter(c => (!key || c.key === key) && (!tf || c.tf === tf)))
+}))
+
+app.post('/api/calls', wrap(async (req, res) => {
+  const call = req.body
+  if (!call || typeof call.key !== 'string' || typeof call.at !== 'number') {
+    res.status(400).json({ error: 'A call needs key and at' })
+    return
+  }
+  const calls = await readJson<Array<Record<string, unknown>>>(CALLS_FILE, [])
+  calls.push({ ...call, loggedAt: Date.now() })
+  await writeJsonAtomic(CALLS_FILE, calls.slice(-MAX_CALLS))
+  res.json({ ok: true })
 }))
 
 app.get('/api/state', wrap(async (_req, res) => {

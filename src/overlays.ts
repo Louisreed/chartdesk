@@ -521,6 +521,33 @@ const projection: Template = {
   }
 }
 
+/** An economic news release: a faint vertical line with a short label at the top. */
+const eventMarker: Template = {
+  name: 'cdEvent',
+  totalStep: 2,
+  needDefaultPointFigure: false,
+  needDefaultXAxisFigure: false,
+  needDefaultYAxisFigure: false,
+  createPointFigures: ({ coordinates: c, bounding, overlay }) => {
+    if (c.length < 1 || c[0].x < 0 || c[0].x > bounding.width) return []
+    const color = overlay.extendData?.color ?? '#e5534b'
+    return [
+      {
+        type: 'line',
+        attrs: { coordinates: [{ x: c[0].x, y: 0 }, { x: c[0].x, y: bounding.height }] },
+        styles: { color: withAlpha(color, 0.5), size: 1, style: 'dashed', dashedValue: [3, 4] },
+        ignoreEvent: true
+      },
+      {
+        type: 'text',
+        attrs: { x: c[0].x + 3, y: 4, text: overlay.extendData?.text ?? '', baseline: 'top' },
+        styles: { color: '#ffffff', size: 10, backgroundColor: withAlpha(color, 0.85), borderRadius: 3, paddingLeft: 4, paddingRight: 4, paddingTop: 2, paddingBottom: 2 },
+        ignoreEvent: true
+      }
+    ]
+  }
+}
+
 function pinStop(points: Array<{ timestamp?: number; dataIndex?: number }>, index: number): void {
   if (points.length > 2 && (index === 0 || index === 2)) {
     points[2].timestamp = points[0].timestamp
@@ -532,7 +559,7 @@ let registered = false
 export function registerCustomOverlays(): void {
   if (registered) return
   registered = true
-  for (const t of [rect, circle, triangle, arrow, channel, hLine, fib, text, measure, position, autoLevel, projection]) registerOverlay(t)
+  for (const t of [rect, circle, triangle, arrow, channel, hLine, fib, text, measure, position, autoLevel, projection, eventMarker]) registerOverlay(t)
 }
 
 // ------------------------------ tool catalogue ------------------------------

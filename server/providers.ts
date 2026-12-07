@@ -71,6 +71,11 @@ function mirrorOf(url: string): string {
   return url
 }
 
+/** Fetch JSON through the shared cache, with retries and the mirror host. */
+export function cachedJson(url: string, ttlMs: number): Promise<any> {
+  return cached(`json:${url}`, ttlMs, () => getJson(url))
+}
+
 async function getJson(url: string, attempt = 0): Promise<any> {
   let res: Response
   try {

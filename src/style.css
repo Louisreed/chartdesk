@@ -238,6 +238,9 @@ input[type='color'].swatch-custom {
 .tab {
   flex: 1;
   height: 36px;
+  font-size: 12px;
+  padding: 0 2px;
+  white-space: nowrap;
   color: var(--muted);
   font-weight: 600;
   border-bottom: 2px solid transparent;
@@ -245,9 +248,9 @@ input[type='color'].swatch-custom {
 .tab.on { color: var(--text); border-bottom-color: var(--accent); }
 .badge {
   display: inline-block;
-  min-width: 18px;
-  padding: 0 5px;
-  margin-left: 4px;
+  min-width: 16px;
+  padding: 0 4px;
+  margin-left: 2px;
   border-radius: 9px;
   background: var(--panel-2);
   font-size: 11px;
@@ -465,3 +468,28 @@ table.keys td:last-child { text-align: right; }
 .story .headline { font-size: 16px; font-weight: 700; margin-bottom: 6px; }
 .story p { margin: 0 0 7px; line-height: 1.5; }
 .outlook-card .why { margin-top: 8px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase; }
+
+/* --------------------------- insights and alerts --------------------------- */
+
+.insight .insight-line { margin: 6px 0 0; line-height: 1.5; }
+.insight .insight-line.up { color: var(--up); }
+.insight .insight-line.down { color: var(--down); }
+.insight .insight-line.muted { color: var(--muted); }
+.frames { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+.frame { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 0; border-radius: 6px; background: var(--panel); color: var(--muted); }
+.frame b { font-size: 16px; line-height: 1; }
+.frame span { font-size: 11px; }
+.frame.up { color: var(--up); }
+.frame.down { color: var(--down); }
+#takeaway .frames-note { color: var(--muted); font-size: 11px; letter-spacing: 0.3px; }
+
+#toasts { position: fixed; right: 16px; bottom: 40px; z-index: 70; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.toast { width: 320px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--accent); border-radius: 9px; box-shadow: var(--shadow); pointer-events: auto; animation: toast-in 0.18s ease-out; }
+.toast b { display: block; margin-bottom: 3px; }
+.toast span { color: var(--muted); font-size: 12px; line-height: 1.45; }
+@keyframes toast-in { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
+.menu-note { padding: 4px 9px 8px; color: var(--muted); font-size: 11px; line-height: 1.45; max-width: 300px; white-space: normal; }
+.alert-log { padding: 4px 9px; font-size: 11px; line-height: 1.4; max-width: 300px; white-space: normal; border-top: 1px solid var(--line); }
+.alert-log b { display: block; color: var(--text); }
+.alert-log span { color: var(--muted); }
+.menu-item.disabled { opacity: 0.45; cursor: default; }

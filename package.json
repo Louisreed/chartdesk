@@ -1,8 +1,8 @@
 {
   "name": "chartdesk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Local charting workstation with unlimited drawings and a live plain-English outlook",
+  "description": "Local charting workstation with unlimited drawings, market context and a live plain-English outlook",
   "type": "module",
   "scripts": {
     "start": "tsx server/index.ts",
